@@ -480,7 +480,36 @@ namespace RhinoCyclesCore.Materials
 				return;
 			}
 
-			var found = Find();
+			if (g_lookingToInstall)
+			{
+				RhinoApp.WriteLine(LOC.STR("Already looking for Blender."));
+				return;
+			}
+
+			// Looking can take seconds, so not on the UI thread; the questions are asked on it.
+			RhinoApp.WriteLine(LOC.STR("Looking for Blender..."));
+			var chosenPrograms = ChosenPrograms();
+			g_lookingToInstall = true;
+			Task.Run(() => Find(chosenPrograms)).ContinueWith(task =>
+			{
+				var found = task.Status == TaskStatus.RanToCompletion ? task.Result : new List<Installation>();
+				RhinoApp.InvokeOnUiThread(new Action(() =>
+				{
+					g_lookingToInstall = false;
+					AskAndInstall(found);
+				}));
+			});
+		}
+
+		/* A search for InstallInteractively running in the background. Only the UI thread reads and sets it. */
+		private static bool g_lookingToInstall;
+
+		private static void AskAndInstall(List<Installation> found)
+		{
+			// An install may have started while it looked.
+			if (RefusedWhileInstalling())
+				return;
+
 			if (found.Count > 0)
 			{
 				var question = string.Format(LOC.STR("Install or update the Rhino Materials add-on in {0}?{1}{1}Choose No to pick another Blender program instead."), Labels(found), Environment.NewLine);

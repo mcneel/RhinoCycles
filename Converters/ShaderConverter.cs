@@ -2385,13 +2385,15 @@ namespace RhinoCyclesCore.Converters
 
 			if (rm.TypeId.Equals(realtimDisplaMaterialId))
 			{
+				// With a back, both sides render through RhinoFullNxt, which takes a Node-Based side's simulated look.
+				var back = rm.FindChild("back") as RenderMaterial;
 				if (rm.FindChild("front") is RenderMaterial front)
 				{
-					shader.RecordDataForFrontShader(front, lw.PreProcessGamma);
+					shader.RecordDataForFrontShader(front, lw.PreProcessGamma, back != null);
 				}
-				if (rm.FindChild("back") is RenderMaterial back)
+				if (back != null)
 				{
-					shader.RecordDataForBackShader(back, lw.PreProcessGamma);
+					shader.RecordDataForBackShader(back, lw.PreProcessGamma, true);
 				}
 				/* Now ensure we have a valid front part of the shader. When a
 				 * double-sided material is added without having a front material

@@ -60,10 +60,34 @@ namespace CyclesComponents
 		private static readonly System.Collections.Concurrent.ConcurrentDictionary<Document, bool> g_openDocuments =
 			new System.Collections.Concurrent.ConcurrentDictionary<Document, bool>();
 		private static bool g_watchingDocuments;
+		/* The XML a graph last wrote, by material id, to tell an undo of the graph from our own writes. */
+		private static readonly Dictionary<Guid, string> g_written = new Dictionary<Guid, string>();
 
 		private static RhinoDoc RhinoDocOf(Guid materialId)
 		{
 			return g_openIn.TryGetValue(materialId, out var serial) ? RhinoDoc.FromRuntimeSerialNumber(serial) : RhinoDoc.ActiveDoc;
+		}
+
+		/* Every material of the document, those inside others, such as a Blend's, too. */
+		private static IEnumerable<RenderMaterial> AllMaterials(RhinoDoc doc)
+		{
+			return doc == null ? Enumerable.Empty<RenderMaterial>() : doc.RenderMaterials.SelectMany(m => WithChildren(m));
+		}
+
+		private static IEnumerable<RenderMaterial> WithChildren(RenderContent content)
+		{
+			if (content is RenderMaterial material)
+				yield return material;
+			for (var child = content.FirstChild; child != null; child = child.NextSibling)
+				foreach (var m in WithChildren(child))
+					yield return m;
+		}
+
+		/* The document's material of this id, wherever it is nested. RenderContent.FromId would
+		 * also find a copy outside the document. */
+		private static RenderMaterial FindMaterial(RhinoDoc doc, Guid id)
+		{
+			return AllMaterials(doc).FirstOrDefault(m => m.Id == id);
 		}
 
 		private static void Forget(Guid materialId)
@@ -72,6 +96,7 @@ namespace CyclesComponents
 				g_openDocuments.TryRemove(doc, out _);
 			g_open.Remove(materialId);
 			g_openIn.Remove(materialId);
+			g_written.Remove(materialId);
 		}
 
 		/// <summary>
@@ -82,7 +107,7 @@ namespace CyclesComponents
 		/// <returns>false if the material or the editor could not be found.</returns>
 		public static bool EditMaterial(Guid materialId)
 		{
-			var material = RhinoDoc.ActiveDoc?.RenderMaterials.FirstOrDefault(m => m.Id == materialId);
+			var material = FindMaterial(RhinoDoc.ActiveDoc, materialId);
 			if (material is null || material.TypeId != MaterialType)
 				return false;
 
@@ -361,7 +386,7 @@ namespace CyclesComponents
 		internal static bool WritesOpenedMaterial(CyclesMaterialOutput output)
 		{
 			var id = MaterialOf(output.Document);
-			var material = id.HasValue ? RhinoDocOf(id.Value)?.RenderMaterials.FirstOrDefault(m => m.Id == id.Value) : null;
+			var material = id.HasValue ? FindMaterial(RhinoDocOf(id.Value), id.Value) : null;
 
 			var outputs = output.Document.Objects.ForwardsOfT<CyclesMaterialOutput>().ToList();
 			return ReferenceEquals(WriterOf(outputs, material), output);
@@ -399,7 +424,9 @@ namespace CyclesComponents
 			if (openedId.HasValue)
 			{
 				// Only the material it was opened from, not a duplicate sharing the writer's id.
-				material = doc.RenderMaterials.FirstOrDefault(m => m.Id == openedId.Value && m.TypeId == MaterialType);
+				material = FindMaterial(doc, openedId.Value);
+				if (material?.TypeId != MaterialType)
+					material = null;
 				if (material is null)
 				{
 					access.AddWarning("No material", "The material this graph was opened from is no longer in its Rhino document.");
@@ -430,7 +457,7 @@ namespace CyclesComponents
 					access.AddError("No Node-Based material", "RhinoCycles is not loaded, or is too old to have the Node-Based material.");
 					return null;
 				}
-				name = "Node-Based";
+				name = material.TypeName;
 			}
 
 			var current = material.Fields.TryGetValue(GraphXmlField, out string existing) ? existing : null;
@@ -461,6 +488,7 @@ namespace CyclesComponents
 					writer.Document.Unmodify();
 			}
 
+			g_written[material.Id] = material.Fields.TryGetValue(GraphXmlField, out string written) ? written : string.Empty;
 			return material;
 		}
 
@@ -470,7 +498,7 @@ namespace CyclesComponents
 		/// </summary>
 		private static RenderMaterial MaterialOfSource(RhinoDoc doc, Guid outputId)
 		{
-			return outputId == Guid.Empty ? null : doc?.RenderMaterials.FirstOrDefault(m => m.TypeId == MaterialType && SourceOf(m, out _) == outputId);
+			return outputId == Guid.Empty ? null : AllMaterials(doc).FirstOrDefault(m => m.TypeId == MaterialType && SourceOf(m, out _) == outputId);
 		}
 
 		/// <summary>
@@ -511,6 +539,9 @@ namespace CyclesComponents
 			{
 				material.EndChange();
 			}
+
+			if (placed != null)
+				g_written[material.Id] = placed;
 		}
 
 		/// <summary>
@@ -523,8 +554,8 @@ namespace CyclesComponents
 			if (!g_open.TryGetValue(materialId, out var doc))
 				return;
 
-			var material = RhinoDocOf(materialId)?.RenderMaterials.FirstOrDefault(m => m.Id == materialId && m.TypeId == MaterialType);
-			if (material != null)
+			var material = FindMaterial(RhinoDocOf(materialId), materialId);
+			if (material?.TypeId == MaterialType)
 			{
 				try
 				{
@@ -539,6 +570,30 @@ namespace CyclesComponents
 			// Forgotten first, so closing the tab does not store it in the material again.
 			Forget(materialId);
 			Editor.Instance?.Documents.Pop(doc, false);
+		}
+
+		/// <summary>
+		/// Open the graph opened from a material again, from the material, when undo or redo
+		/// changed the graph it wrote. Otherwise the graph's next solution would write over what
+		/// undo restored. RhinoCycles calls this by reflection.
+		/// </summary>
+		public static void ReloadMaterial(Guid materialId)
+		{
+			if (!g_open.TryGetValue(materialId, out var doc))
+				return;
+
+			var material = FindMaterial(RhinoDocOf(materialId), materialId);
+			if (material?.TypeId != MaterialType)
+				return;
+
+			var xml = material.Fields.TryGetValue(GraphXmlField, out string text) ? text : string.Empty;
+			if (g_written.TryGetValue(materialId, out var written) && written == xml)
+				return;
+
+			// Forgotten first, so closing the tab does not store the graph over what undo restored.
+			Forget(materialId);
+			Editor.Instance?.Documents.Pop(doc, false);
+			EditMaterial(materialId);
 		}
 
 		#region edits from the material editor
@@ -612,7 +667,7 @@ namespace CyclesComponents
 			if (!IsMaterialDocument(doc))
 				return true;
 
-			var material = RhinoDocOf(materialId)?.RenderMaterials.FirstOrDefault(m => m.Id == materialId);
+			var material = FindMaterial(RhinoDocOf(materialId), materialId);
 			var writer = WriterOf(doc.Objects.ForwardsOfT<CyclesMaterialOutput>().ToList(), material);
 			return writer != null && !writer.Paused;
 		}
@@ -624,8 +679,8 @@ namespace CyclesComponents
 		private static Document SourceGraph(Editor editor, Guid materialId)
 		{
 			var rhinoDoc = RhinoDoc.ActiveDoc;
-			var material = rhinoDoc?.RenderMaterials.FirstOrDefault(m => m.Id == materialId && m.TypeId == MaterialType);
-			if (material is null)
+			var material = FindMaterial(rhinoDoc, materialId);
+			if (material?.TypeId != MaterialType)
 				return null;
 
 			// Written from a material document since, so no graph outside one writes it.
@@ -761,9 +816,9 @@ namespace CyclesComponents
 			// Keep what changed since the last solution, such as moved components.
 			foreach (var pair in g_open.Where(p => ReferenceEquals(p.Value, e.Stack.Root)).ToList())
 			{
-				var material = RhinoDocOf(pair.Key)?.RenderMaterials.FirstOrDefault(m => m.Id == pair.Key && m.TypeId == MaterialType);
+				var material = FindMaterial(RhinoDocOf(pair.Key), pair.Key);
 				Forget(pair.Key);
-				if (material is null)
+				if (material?.TypeId != MaterialType)
 					continue;
 
 				// Not out of the event, so Grasshopper 2 still closes the tab.
@@ -785,8 +840,8 @@ namespace CyclesComponents
 		{
 			foreach (var pair in g_open.ToList())
 			{
-				var material = e.Document?.RenderMaterials.FirstOrDefault(m => m.Id == pair.Key && m.TypeId == MaterialType);
-				if (material is null)
+				var material = FindMaterial(e.Document, pair.Key);
+				if (material?.TypeId != MaterialType)
 					continue;
 
 				try
@@ -807,7 +862,7 @@ namespace CyclesComponents
 		private static void CloseDocument(object sender, DocumentEventArgs e)
 		{
 			foreach (var id in g_open.Keys.ToList())
-				if (g_openIn.TryGetValue(id, out var serial) ? serial == e.Document?.RuntimeSerialNumber : e.Document?.RenderMaterials.Any(m => m.Id == id) == true)
+				if (g_openIn.TryGetValue(id, out var serial) ? serial == e.Document?.RuntimeSerialNumber : FindMaterial(e.Document, id) != null)
 					Forget(id);
 		}
 	}

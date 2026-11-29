@@ -78,6 +78,14 @@ namespace RhinoCyclesCore.Materials
 		/// </summary>
 		private static void OnContentChanged(object sender, RenderContentChangedEventArgs e)
 		{
+			// An undo or redo of the graph while it is open in Grasshopper 2 opens it again from the material.
+			if (!g_changing && e.ChangeContext == ChangeContexts.Undo && e.Content is NodeBasedMaterial undone)
+			{
+				var undoneId = undone.Id;
+				Eto.Forms.Application.Instance.AsyncInvoke(() => ReloadInGrasshopper(undoneId));
+				return;
+			}
+
 			if (g_changing || e.ChangeContext != ChangeContexts.UI || !(e.Content is NodeBasedMaterial changed) || e.OldContent == null)
 				return;
 
@@ -102,7 +110,7 @@ namespace RhinoCyclesCore.Materials
 			var doc = changed.DocumentAssoc;
 			Eto.Forms.Application.Instance.AsyncInvoke(() =>
 			{
-				if (!(doc?.RenderMaterials.FirstOrDefault(m => m.Id == id) is NodeBasedMaterial material) ||
+				if (!(FindInDocument(doc, id) is NodeBasedMaterial material) ||
 				    !material.Fields.TryGetValue(GraphXmlField, out string text))
 					return;
 
@@ -165,6 +173,24 @@ namespace RhinoCyclesCore.Materials
 			{
 				return null;
 			}
+		}
+
+		/// <summary>
+		/// The document's material of this id, wherever it is nested, such as in a Blend.
+		/// RenderContent.FromId would also find a copy outside the document.
+		/// </summary>
+		internal static RenderMaterial FindInDocument(Rhino.RhinoDoc doc, Guid id)
+		{
+			return doc == null ? null : doc.RenderMaterials.SelectMany(m => WithChildren(m)).FirstOrDefault(m => m.Id == id);
+		}
+
+		private static IEnumerable<RenderMaterial> WithChildren(RenderContent content)
+		{
+			if (content is RenderMaterial material)
+				yield return material;
+			for (var child = content.FirstChild; child != null; child = child.NextSibling)
+				foreach (var m in WithChildren(child))
+					yield return m;
 		}
 
 		/* A whole material file pasted into the field stays there only until the field takes its graph. */
@@ -252,9 +278,13 @@ namespace RhinoCyclesCore.Materials
 		/// <returns>false if the open graph keeps its own value.</returns>
 		internal bool SetGraphValue(string xml, string node, string socket, string value)
 		{
+			var before = ValueText(node, socket);
 			switch (ApplyEditInGrasshopper(Id, node, socket, value))
 			{
-				case 1: return true;
+				case 1:
+					// Grasshopper 2 writes the material without undo, so the undo step goes through the graph.
+					RecordValueUndo(node, socket, before, value);
+					return true;
 				case 2: return false;
 			}
 
@@ -282,6 +312,88 @@ namespace RhinoCyclesCore.Materials
 					doc.EndUndoRecord(undo);
 			}
 			return true;
+		}
+
+		/* The graph's value for an input as text, its default where the XML leaves it out. */
+		private string ValueText(string node, string socket)
+		{
+			var xml = Fields.TryGetValue(GraphXmlField, out string text) && !string.IsNullOrWhiteSpace(text) ? text : EmptyGraphXml;
+			var graph = CyclesGraphXml.Parse(xml);
+			var type = graph?.NodeType(node);
+			if (type == null)
+				return null;
+			return graph.Value(node, socket) ?? CyclesGraphXml.ReaderDefault(type, socket) ??
+			       ccl.ShaderNodeTypes.Find(type)?.Inputs.FirstOrDefault(s => string.Equals(s.Name, socket, StringComparison.OrdinalIgnoreCase))?.Default;
+		}
+
+		/* A value change in the open Grasshopper 2 graph, and the value it replaced. */
+		private sealed class ValueChange
+		{
+			public Guid Material;
+			public string Node, Socket, Value, Replaced;
+
+			public ValueChange Reversed() => new ValueChange { Material = Material, Node = Node, Socket = Socket, Value = Replaced, Replaced = Value };
+		}
+
+		private void RecordValueUndo(string node, string socket, string before, string after)
+		{
+			var doc = DocumentAssoc;
+			if (doc == null || before == null || before == after)
+				return;
+
+			var undo = doc.BeginUndoRecord(LOC.STR("Node-Based Value"));
+			try
+			{
+				doc.AddCustomUndoEvent(LOC.STR("Node-Based Value"), UndoValue, new ValueChange { Material = Id, Node = node, Socket = socket, Value = before, Replaced = after });
+			}
+			finally
+			{
+				if (undo != 0)
+					doc.EndUndoRecord(undo);
+			}
+		}
+
+		/* Undo and redo of a value set through the open graph; each records the other. */
+		private static void UndoValue(object sender, Rhino.Commands.CustomUndoEventArgs e)
+		{
+			if (!(e.Tag is ValueChange change))
+				return;
+
+			e.Document.AddCustomUndoEvent(e.ActionDescription, UndoValue, change.Reversed());
+			if (FindInDocument(e.Document, change.Material) is NodeBasedMaterial material)
+				material.PutValue(change.Node, change.Socket, change.Value);
+		}
+
+		/* Through the open graph, or into the XML if the graph has been closed since. */
+		private void PutValue(string node, string socket, string value)
+		{
+			if (ApplyEditInGrasshopper(Id, node, socket, value) != 0)
+				return;
+
+			var xml = Fields.TryGetValue(GraphXmlField, out string text) && !string.IsNullOrWhiteSpace(text) ? text : EmptyGraphXml;
+			var graph = CyclesGraphXml.Parse(xml);
+			if (graph == null)
+				return;
+
+			var edits = Fields.TryGetValue(EditsField, out string pending) ? pending : string.Empty;
+			g_changing = true;
+			try
+			{
+				BeginChange(ChangeContexts.Undo);
+				try
+				{
+					Fields.Set(GraphXmlField, graph.WithValue(node, socket, value));
+					Fields.Set(EditsField, CyclesGraphXml.AddEdit(edits, node, socket, value));
+				}
+				finally
+				{
+					EndChange();
+				}
+			}
+			finally
+			{
+				g_changing = false;
+			}
 		}
 
 		/// <summary>
@@ -364,6 +476,14 @@ namespace RhinoCyclesCore.Materials
 		{
 			var apply = FindGraphEditing()?.GetMethod("ApplyEdit", new[] { typeof(Guid), typeof(string), typeof(string), typeof(string) });
 			return apply != null && TryInvoke(apply, new object[] { materialId, node, socket, value }, out var result) ? (int)result : 0;
+		}
+
+		/* GraphEditing.ReloadMaterial: an open graph whose material undo changed opens again from it. */
+		private static void ReloadInGrasshopper(Guid materialId)
+		{
+			var reload = FindGraphEditing()?.GetMethod("ReloadMaterial", new[] { typeof(Guid) });
+			if (reload != null)
+				TryInvoke(reload, new object[] { materialId }, out _);
 		}
 
 		/// <summary>

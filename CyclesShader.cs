@@ -82,13 +82,13 @@ namespace RhinoCyclesCore
 
 		public uint DocumentSerialNumber => _docsrn;
 
-		public bool RecordDataForFrontShader(RenderMaterial rm, float gamma)
+		public bool RecordDataForFrontShader(RenderMaterial rm, float gamma, bool nested = false)
 		{
 			_front = new ShaderBody(Id)
 			{
 				UnitScale = (float)Rhino.LengthUnit.Scale(Rhino.LengthUnit.Meters, ModelUnits)
 			};
-			return RecordDataForShaderPart(_front, rm, gamma);
+			return RecordDataForShaderPart(_front, rm, gamma, nested);
 		}
 
 		public ShaderBody BuildDecalMaterialShader(RenderMaterial rm, float gamma)
@@ -122,13 +122,13 @@ namespace RhinoCyclesCore
 		public bool InvisibleUnderside { get; set; } = false;
 		public bool ShadowCatcher { get; set; } = false;
 
-		public bool RecordDataForBackShader(RenderMaterial rm, float gamma)
+		public bool RecordDataForBackShader(RenderMaterial rm, float gamma, bool nested = false)
 		{
 			_back = new ShaderBody(Id)
 			{
 				UnitScale = (float)Rhino.LengthUnit.Scale(Rhino.LengthUnit.Meters, ModelUnits)
 			};
-			return RecordDataForShaderPart(_back, rm, gamma);
+			return RecordDataForShaderPart(_back, rm, gamma, nested);
 		}
 
 		public ShaderBody Front => _front;

@@ -323,8 +323,15 @@ namespace CyclesComponents
 			// convert_closure_to_* exist, but Cycles leaves such a link out.
 			if (fromType == "closure")
 				return false;
+
+			// convert_float_to_string exists, but Cycles' shader compiler has no room for a string.
+			if (!g_convertible.Contains(fromType) || !g_convertible.Contains(toType))
+				return false;
 			return ShaderNodeTypes.Find($"convert_{fromType}_to_{toType}") != null;
 		}
+
+		/* The types shader_xml.cpp's is_convertible lets a link convert between. */
+		private static readonly HashSet<string> g_convertible = new HashSet<string>(StringComparer.Ordinal) { "float", "int", "color", "vector", "point", "normal" };
 
 		private Function[] CurveFunctions(IDataAccess access, (string Name, string Code)[] channels)
 		{

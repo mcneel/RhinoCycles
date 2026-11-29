@@ -150,7 +150,7 @@ namespace RhinoCyclesCore.Materials
 				several = iterator.Next() != null;
 
 				// The document's own material, so a change is undoable and reaches Raytraced.
-				return selected.DocumentAssoc?.RenderMaterials.FirstOrDefault(m => m.Id == selected.Id) as NodeBasedMaterial ?? selected;
+				return NodeBasedMaterial.FindInDocument(selected.DocumentAssoc, selected.Id) as NodeBasedMaterial ?? selected;
 			}
 		}
 
