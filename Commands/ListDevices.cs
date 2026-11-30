@@ -45,9 +45,10 @@ namespace RhinoCycles.Commands
 
 			// The path and date tell the big_libs payload from a local +Cycles build.
 			RhinoApp.WriteLine($"Cycles {CSycles.version_string()}");
+			// On macOS the library sits in the RhinoCycles.rhp bundle, beside this assembly.
 			var ccyclesPath = Path.Combine(
 				Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? string.Empty,
-				"ccycles.dll");
+				Rhino.Runtime.HostUtils.RunningOnOSX ? "libccycles.dylib" : "ccycles.dll");
 			if (File.Exists(ccyclesPath))
 			{
 				RhinoApp.WriteLine($"	{ccyclesPath}");
