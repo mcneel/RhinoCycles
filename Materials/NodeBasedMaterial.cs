@@ -240,7 +240,7 @@ namespace RhinoCyclesCore.Materials
 			{
 				if (!material_icons.TryGetValue(size, out var icon))
 				{
-					Image img = Rhino.Resources.Assets.Rhino.SystemDrawing.Bitmaps.TryGet(Rhino.Resources.ResourceIds.Svg_CyclesMaterialSvg, new Size(48, 48));
+					Image img = Rhino.Resources.Assets.Rhino.SystemDrawing.Bitmaps.TryGet(Rhino.Resources.ResourceIds.Svg_NodeBasedMaterialSvg, new Size(48, 48));
 					if (img == null)
 						return false;
 					icon = new Bitmap(img);
