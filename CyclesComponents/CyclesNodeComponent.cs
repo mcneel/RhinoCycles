@@ -72,6 +72,22 @@ namespace CyclesComponents
 			for (var i = 0; i < Parameters.InputCount; i++)
 				if (Parameters.Input(i) is TextParameter parameter && FindSocket(sockets, parameter) is ShaderNodeSocketInfo socket && socket.Type == "enum")
 					SetEnumPresets(parameter, socket);
+
+			// Inputs saved before CyclesInputParameter existed are generic; read them again as one, wires and values included.
+			var saved = reader.FindReader(nameof(Parameters))?.FindReader("in");
+			for (var i = 0; saved != null && i < Parameters.InputCount; i++)
+			{
+				if (Parameters.Input(i).GetType() != typeof(GenericParameter) || !(FindSocket(sockets, Parameters.Input(i)) is ShaderNodeSocketInfo socket))
+					continue;
+
+				var item = saved.FindReader(new Name("i", i));
+				if (item is null)
+					continue;
+
+				// Still loading, so nothing to undo.
+				Parameters.RemoveInput(i, default(Grasshopper2.Undo.ActionList));
+				Parameters.AddInput(new CyclesInputParameter(item, socket.Type), i, default(Grasshopper2.Undo.ActionList));
+			}
 		}
 
 		public override void Store(IWriter writer)
@@ -119,7 +135,7 @@ namespace CyclesComponents
 				if (socket.IsLinkable)
 				{
 					// Either a value or a socket from another node, so it has to be generic.
-					inputs.AddGeneric(name, code, info, Access.Item, Requirement.MayBeMissing);
+					inputs.Add(new CyclesInputParameter(name, code, info, socket.Type), Requirement.MayBeMissing);
 					continue;
 				}
 
@@ -131,7 +147,7 @@ namespace CyclesComponents
 					case "float": inputs.AddNumber(name, code, info, Access.Item, Requirement.MayBeMissing); break;
 					case "string": inputs.AddText(name, code, info, Access.Item, Requirement.MayBeMissing); break;
 					case "enum": AddEnum(inputs, name, code, info, socket); break;
-					default: inputs.AddGeneric(name, code, info, Access.Item, Requirement.MayBeMissing); break;
+					default: inputs.Add(new CyclesInputParameter(name, code, info, socket.Type), Requirement.MayBeMissing); break;
 				}
 			}
 		}
@@ -368,6 +384,15 @@ namespace CyclesComponents
 			var name = parameter.Nomen.Name;
 			return sockets.FirstOrDefault(s => string.Equals(NodeCatalog.ParameterName(s, sockets), name, StringComparison.Ordinal)) ??
 			       (IsChannel(sockets, name) ? null : sockets.FirstOrDefault(s => string.Equals(s.Name, parameter.UserName, StringComparison.Ordinal)));
+		}
+
+		/// <summary>
+		/// The input socket a parameter of this component was added for, or null.
+		/// </summary>
+		internal ShaderNodeSocketInfo SocketOf(IParameter parameter)
+		{
+			var nodeType = ShaderNodeTypes.Find(NodeType);
+			return nodeType is null ? null : FindSocket(NodeCatalog.VisibleInputs(nodeType).ToList(), parameter);
 		}
 
 		private static bool IsChannel(IEnumerable<ShaderNodeSocketInfo> sockets, string name)
