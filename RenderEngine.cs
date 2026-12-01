@@ -24,7 +24,6 @@ using Rhino.UI;
 using RhinoCyclesCore.Core;
 using RhinoCyclesCore.Database;
 using System;
-using System.Diagnostics;
 using System.Drawing;
 using System.Threading;
 
@@ -533,8 +532,8 @@ namespace RhinoCyclesCore
 			// try to get scene lock. Necessary since UploadData might still be writing to
 			// the session. Wait for it to react to state being set to Stopping.
 			// Once we can lock we know there is no other actor accessing the session, so
-			// we can just unlock and continue with the teardown.
-			Debug.Assert(Session != null);
+			// we can just unlock and continue with the teardown. There is no session yet when
+			// the render is stopped before it got the render device.
 			if (Session != null)
 			{
 				RcCore.It.AddLogStringIfVerbose("Session Wait, lock and unlock start");
@@ -547,7 +546,8 @@ namespace RhinoCyclesCore
 				Session.Cancel("StopTheRenderer");
 				Thread.Sleep(500);
 				RcCore.It.AddLogStringIfVerbose("Session Dispose start");
-				Session.Dispose();
+				// Through RcCore, so a render thread releasing it at the same time waits.
+				RcCore.It.ReleaseSession(Session);
 				RcCore.It.AddLogStringIfVerbose("Session Dispose end");
 			}
 			CancelRender = true;
