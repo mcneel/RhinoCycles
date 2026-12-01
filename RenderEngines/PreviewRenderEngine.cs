@@ -48,7 +48,28 @@ namespace RhinoCyclesCore.RenderEngines
 
 		public bool Success { get; set; } = false;
 
+		/// <summary>
+		/// True when the preview handed the render device to a production render before it
+		/// finished. Render it again with a new engine: the RDK doesn't ask again.
+		/// </summary>
+		public bool StoodDown { get; private set; } = false;
+
+		/// <summary>
+		/// Hand the render device to a production render. The RDK's timer stays paused until
+		/// CreatePreview renders the preview again.
+		/// </summary>
+		private void StandDown()
+		{
+			StoodDown = true;
+			PreviewEventArgs.PauseAbandonTimeout();
+		}
+
 		public int PreviewSamples { get; set; }
+
+		/// <summary>
+		/// The RDK's default preview timeout, restarted when the preview starts rendering.
+		/// </summary>
+		const int PreviewAbandonTimeoutMs = 20000;
 
 		/// <summary>
 		/// Renderer entry point for preview rendering
@@ -63,15 +84,21 @@ namespace RhinoCyclesCore.RenderEngines
 				var cyclesEngine = (PreviewRenderEngine)oPipe;
 				cyclesEngine.Success = false;
 
+				// The RDK abandons a preview after its timeout and never asks for it again, so
+				// waiting for the device doesn't count.
+				cyclesEngine.PreviewEventArgs.PauseAbandonTimeout();
+
 				bool ShouldGiveUpWaiting() => cyclesEngine.CancelRender || cyclesEngine.PreviewEventArgs.Cancel;
 				if (!RcCore.It.EnterRenderDeviceGate("PreviewRenderEngine.Renderer", ShouldGiveUpWaiting))
 				{
 					RcCore.It.AddLogString("PreviewRenderEngine.Renderer did not get the render device, no preview");
+					cyclesEngine.Dispose();
 					return;
 				}
 
 				try
 				{
+					cyclesEngine.PreviewEventArgs.RestartAbandonTimeout(PreviewAbandonTimeoutMs);
 					RenderOnRenderDevice(cyclesEngine);
 				}
 				finally
@@ -99,6 +126,7 @@ namespace RhinoCyclesCore.RenderEngines
 			if (cyclesEngine.CancelRender)
 			{
 				RcCore.It.AddLogStringIfVerbose("Preview render cancelled. Exit before rendering, 1");
+				cyclesEngine.Dispose();
 				return;
 			}
 
@@ -126,6 +154,16 @@ namespace RhinoCyclesCore.RenderEngines
 			if (cyclesEngine.CancelRender)
 			{
 				RcCore.It.AddLogStringIfVerbose("Preview render cancelled. Exit before rendering, 2");
+				cyclesEngine.Dispose();
+				return;
+			}
+
+			// Creating a HIP session can take seconds; hand the device over before that.
+			if (RcCore.It.ProductionRenderWaiting)
+			{
+				RcCore.It.AddLogString("PreviewRenderEngine.Renderer: standing down before the session, a render wants the device");
+				cyclesEngine.StandDown();
+				cyclesEngine.Dispose();
 				return;
 			}
 
@@ -158,7 +196,20 @@ namespace RhinoCyclesCore.RenderEngines
 				full_width: size.Width,
 				full_height: size.Height,
 				pixel_size: pixelSize);
-			cyclesEngine.Session.Start();
+
+			// A render asked for the device while the session was set up.
+			if (RcCore.It.ProductionRenderWaiting)
+			{
+				RcCore.It.AddLogString("PreviewRenderEngine.Renderer: standing down before rendering, a render wants the device");
+				cyclesEngine.StandDown();
+				cyclesEngine.CancelRender = true;
+				cyclesEngine.Finished = true;
+				renderSuccess = false;
+			}
+			else
+			{
+				cyclesEngine.Session.Start();
+			}
 
 			while (!cyclesEngine.Finished)
 			{
@@ -184,11 +235,12 @@ namespace RhinoCyclesCore.RenderEngines
 					cyclesEngine.CancelRender = true;
 					cyclesEngine.Finished = true;
 				}
-				// Hand the device to a waiting render; the RDK asks for this preview
-				// again afterwards (RH-98759).
-				else if (RcCore.It.ProductionRenderWaiting)
+				// Hand the device to a waiting render (RH-98759), unless the preview just finished.
+				// CreatePreview renders the preview again once the device is free.
+				else if (!cyclesEngine.Finished && RcCore.It.ProductionRenderWaiting)
 				{
 					RcCore.It.AddLogString("PreviewRenderEngine.Renderer: standing down, a render wants the device");
+					cyclesEngine.StandDown();
 					cyclesEngine.State = State.Stopping;
 					cyclesEngine.CancelRender = true;
 					cyclesEngine.Finished = true;

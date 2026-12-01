@@ -265,31 +265,42 @@ namespace CyclesForRhino.CyclesForRhino
 				return;
 			}
 
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: create preview engine start");
-			var engine = new PreviewRenderEngine(scene, Id, active_doc.RuntimeSerialNumber)
+			PreviewRenderEngine engine;
+			while (true)
 			{
-				BufferRectangle = new Rectangle(new Point(0, 0), scene.PreviewImageSize),
-				FullSize = scene.PreviewImageSize
-			};
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: create preview engine start");
+				engine = new PreviewRenderEngine(scene, Id, active_doc.RuntimeSerialNumber)
+				{
+					BufferRectangle = new Rectangle(new Point(0, 0), scene.PreviewImageSize),
+					FullSize = scene.PreviewImageSize
+				};
 
-			engine.RenderDimension = scene.PreviewImageSize;
-			/* create a window-less, non-document controlled render window */
-			engine.RenderWindow = Rhino.Render.RenderWindow.Create(scene.PreviewImageSize);
-			engine.RenderWindow.RegisterPostEffectExecutionControl(engine.PEEController);
-			engine.RenderWindow.SetSize(scene.PreviewImageSize);
-			engine.Database.RenderDimension = engine.RenderDimension;
-			engine.RenderWindow.AddChannel(Rhino.Render.RenderWindow.StandardChannels.RGBA);
+				engine.RenderDimension = scene.PreviewImageSize;
+				/* create a window-less, non-document controlled render window */
+				engine.RenderWindow = Rhino.Render.RenderWindow.Create(scene.PreviewImageSize);
+				engine.RenderWindow.RegisterPostEffectExecutionControl(engine.PEEController);
+				engine.RenderWindow.SetSize(scene.PreviewImageSize);
+				engine.Database.RenderDimension = engine.RenderDimension;
+				engine.RenderWindow.AddChannel(Rhino.Render.RenderWindow.StandardChannels.RGBA);
 
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: create preview engine done");
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: create preview engine done");
 
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: create world start");
-			engine.CreateWorld();
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: create world done");
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: create world start");
+				engine.CreateWorld();
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: create world done");
 
-			/* render the preview scene */
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: render preview start");
-			PreviewRenderEngine.Renderer(engine);
-			RcCore.It.AddLogStringIfVerbose("CreatePreview: create world done");
+				/* render the preview scene */
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: render preview start");
+				PreviewRenderEngine.Renderer(engine);
+				RcCore.It.AddLogStringIfVerbose("CreatePreview: render preview done");
+
+				// The RDK never asks again for a preview that ends without an image, so one that
+				// stood down for a production render is rendered again once the device is free.
+				if (!engine.StoodDown || scene.Cancel) break;
+
+				RcCore.It.AddLogString($"CreatePreview {scene.ContentKind}, {scene.Reason} {scene.Quality} {scene.Id} stood down, rendering it again");
+				engine.RenderWindow.Dispose();
+			}
 
 			/* set final preview bitmap, or null if cancelled */
 			RcCore.It.AddLogStringIfVerbose("CreatePreview: set preview result start");
