@@ -450,7 +450,7 @@ namespace RhinoCyclesCore.Materials
 			if (offered == null)
 			{
 				blenders = found.Where(b => !b.HasAddOnVersion(shipped)).ToList();
-				question = string.Format(LOC.STR("Rhino has an add-on for Blender that copies Blender materials to Rhino as Node-Based materials, and back. Install it into {0}?{1}{1}You can also install it later with the {2} command, or from the Nodes section of a Node-Based material."),
+				question = string.Format(LOC.STR("Rhino has an add-on for Blender that copies Blender materials to Rhino as Node-Based materials, and back. Install it into {0}?{1}{1}You can also install it later with the {2} command."),
 					Labels(blenders), Environment.NewLine, LOC.COMMANDNAME("InstallBlenderAddOn"));
 			}
 			else
