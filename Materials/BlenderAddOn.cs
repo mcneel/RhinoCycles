@@ -456,7 +456,7 @@ namespace RhinoCyclesCore.Materials
 			else
 			{
 				blenders = found.Where(b => b.HasAddOn && !b.HasAddOnVersion(shipped)).ToList();
-				question = string.Format(LOC.STR("This Rhino has a newer version of the Blender add-on that copies materials to and from Rhino. Update it in {0}?"), Labels(blenders));
+				question = string.Format(LOC.STR("This Rhino has a newer version of the add-on for Blender that copies materials to and from Rhino. Update it in {0}?"), Labels(blenders));
 			}
 			if (blenders.Count == 0)
 				return;
@@ -476,7 +476,7 @@ namespace RhinoCyclesCore.Materials
 
 			if (!IsShipped)
 			{
-				Dialogs.ShowMessage(LOC.STR("The Blender add-on is not part of this Rhino installation."), Title);
+				Dialogs.ShowMessage(LOC.STR("The add-on for Blender is not part of this Rhino installation."), Title);
 				return;
 			}
 
@@ -568,11 +568,11 @@ namespace RhinoCyclesCore.Materials
 			}
 			catch (Exception ex)
 			{
-				Dialogs.ShowMessage(string.Format(LOC.STR("Could not prepare the Blender add-on: {0}"), ex.Message), Title);
+				Dialogs.ShowMessage(string.Format(LOC.STR("Could not prepare the add-on for Blender: {0}"), ex.Message), Title);
 				return;
 			}
 
-			RhinoApp.WriteLine(string.Format(LOC.STR("Installing the Blender add-on into {0}..."), Labels(list)));
+			RhinoApp.WriteLine(string.Format(LOC.STR("Installing the add-on for Blender into {0}..."), Labels(list)));
 			g_installing = true;
 			Task.Run(() => list.Select(b => (Blender: b, Error: InstallInto(b, package))).ToList()).ContinueWith(task =>
 			{
@@ -595,7 +595,7 @@ namespace RhinoCyclesCore.Materials
 			// Read once: the install can finish while the message is up.
 			var installing = g_installing;
 			if (installing)
-				Dialogs.ShowMessage(LOC.STR("The Blender add-on is being installed already."), Title);
+				Dialogs.ShowMessage(LOC.STR("The add-on for Blender is being installed already."), Title);
 			return installing;
 		}
 
