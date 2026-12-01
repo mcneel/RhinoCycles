@@ -535,7 +535,7 @@ namespace RhinoCyclesCore.Materials
 
 			var dialog = new Rhino.UI.OpenFileDialog { Title = LOC.STR("Choose the Blender program") };
 			if (HostUtils.RunningOnWindows)
-				dialog.Filter = LOC.STR("Blender") + " (blender.exe)|blender.exe";
+				dialog.Filter = "Blender (blender.exe)|blender.exe";
 			else
 				dialog.InitialDirectory = "/Applications";
 			if (!dialog.ShowOpenDialog())
@@ -729,7 +729,7 @@ namespace RhinoCyclesCore.Materials
 			}
 		}
 
-		private static string Title => LOC.STR("Blender Add-on");
+		private static string Title => LOC.STR("Add-on for Blender");
 
 		private static string Labels(IEnumerable<Installation> blenders)
 		{
