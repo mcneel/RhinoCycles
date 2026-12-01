@@ -295,7 +295,7 @@ namespace RhinoCyclesCore.Core
 				// one, so match the object, not just the id.
 				lock (session)
 				{
-					if (active_sessions.TryGetValue(session.Id, out var listed) && ReferenceEquals(listed, session))
+					if (IsSessionActive(session))
 					{
 						AddLogStringIfVerbose($"ReleaseSession: cancel session {session.Id} start");
 						session.QuickCancel();
@@ -309,6 +309,13 @@ namespace RhinoCyclesCore.Core
 			}
 			AddLogStringIfVerbose("ReleaseSession: exit");
 		}
+
+		/// <summary>
+		/// True until <see cref="ReleaseSession"/> has destroyed the session. Check it while holding
+		/// lock(session) to use the session safely.
+		/// </summary>
+		public bool IsSessionActive(Session session) =>
+			session != null && active_sessions.TryGetValue(session.Id, out var listed) && ReferenceEquals(listed, session);
 
 		public void ReleaseActiveSessions()
 		{

@@ -534,21 +534,35 @@ namespace RhinoCyclesCore
 			// Once we can lock we know there is no other actor accessing the session, so
 			// we can just unlock and continue with the teardown. There is no session yet when
 			// the render is stopped before it got the render device.
-			if (Session != null)
+			var session = Session;
+			if (session != null)
 			{
-				RcCore.It.AddLogStringIfVerbose("Session Wait, lock and unlock start");
-				Session.WaitUntilLocked();
-				Session.Unlock();
-				RcCore.It.AddLogStringIfVerbose("Session Wait, lock and unlock end");
-				RcCore.It.AddLogStringIfVerbose("Session QuickCancel start");
-				Session.QuickCancel();
-				RcCore.It.AddLogStringIfVerbose("Session QuickCancel end");
-				Session.Cancel("StopTheRenderer");
-				Thread.Sleep(500);
-				RcCore.It.AddLogStringIfVerbose("Session Dispose start");
-				// Through RcCore, so a render thread releasing it at the same time waits.
-				RcCore.It.ReleaseSession(Session);
-				RcCore.It.AddLogStringIfVerbose("Session Dispose end");
+				// Under ReleaseSession's lock, so another thread can't destroy the session while
+				// it is used here. Skip it if one already has.
+				bool active;
+				lock (session)
+				{
+					active = RcCore.It.IsSessionActive(session);
+					if (active)
+					{
+						RcCore.It.AddLogStringIfVerbose("Session Wait, lock and unlock start");
+						session.WaitUntilLocked();
+						session.Unlock();
+						RcCore.It.AddLogStringIfVerbose("Session Wait, lock and unlock end");
+						RcCore.It.AddLogStringIfVerbose("Session QuickCancel start");
+						session.QuickCancel();
+						RcCore.It.AddLogStringIfVerbose("Session QuickCancel end");
+						session.Cancel("StopTheRenderer");
+					}
+				}
+				if (active)
+				{
+					Thread.Sleep(500);
+					RcCore.It.AddLogStringIfVerbose("Session Dispose start");
+					// Through RcCore, so a render thread releasing it at the same time waits.
+					RcCore.It.ReleaseSession(session);
+					RcCore.It.AddLogStringIfVerbose("Session Dispose end");
+				}
 			}
 			CancelRender = true;
 			State = State.Stopped;
