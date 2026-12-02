@@ -15,6 +15,7 @@ limitations under the License.
 **/
 
 using ccl;
+using Rhino;
 using Rhino.Render;
 using RhinoCyclesCore.Core;
 using System;
@@ -72,24 +73,51 @@ namespace RhinoCyclesCore.RenderEngines
 		const int PreviewAbandonTimeoutMs = 20000;
 
 		/// <summary>
+		/// True while a preview holds <see cref="RcCore.PreviewRendererLock"/> and waits for the
+		/// render device.
+		/// </summary>
+		static volatile bool waitingForRenderDevice = false;
+
+		/// <summary>
 		/// Renderer entry point for preview rendering
 		///
-		/// Also waits for a production render, which shares the render device (RH-98759).
+		/// Also waits for a production render, which shares the render device (RH-98759). A preview
+		/// made on the UI thread, such as a library thumbnail, can't be cancelled, so it gives up
+		/// instead of waiting for a render.
 		/// </summary>
 		/// <param name="oPipe"></param>
 		public static void Renderer(object oPipe)
 		{
-			lock (RcCore.It.PreviewRendererLock)
+			var cyclesEngine = (PreviewRenderEngine)oPipe;
+			cyclesEngine.Success = false;
+			bool onUiThread = !RhinoApp.InvokeRequired;
+
+			// The RDK abandons a preview after its timeout and never asks for it again, so waiting
+			// doesn't count. Pause before taking the lock: a preview on the UI thread can hold it.
+			cyclesEngine.PreviewEventArgs.PauseAbandonTimeout();
+
+			if (!EnterPreviewRendererLock(onUiThread))
 			{
-				var cyclesEngine = (PreviewRenderEngine)oPipe;
-				cyclesEngine.Success = false;
+				RcCore.It.AddLogString("PreviewRenderEngine.Renderer: a render has the render device, no preview on the UI thread");
+				cyclesEngine.Dispose();
+				return;
+			}
 
-				// The RDK abandons a preview after its timeout and never asks for it again, so
-				// waiting for the device doesn't count.
-				cyclesEngine.PreviewEventArgs.PauseAbandonTimeout();
+			try
+			{
+				bool ShouldGiveUpWaiting() => onUiThread || cyclesEngine.CancelRender || cyclesEngine.PreviewEventArgs.Cancel;
+				bool gotDevice;
+				waitingForRenderDevice = !onUiThread;
+				try
+				{
+					gotDevice = RcCore.It.EnterRenderDeviceGate("PreviewRenderEngine.Renderer", ShouldGiveUpWaiting);
+				}
+				finally
+				{
+					waitingForRenderDevice = false;
+				}
 
-				bool ShouldGiveUpWaiting() => cyclesEngine.CancelRender || cyclesEngine.PreviewEventArgs.Cancel;
-				if (!RcCore.It.EnterRenderDeviceGate("PreviewRenderEngine.Renderer", ShouldGiveUpWaiting))
+				if (!gotDevice)
 				{
 					RcCore.It.AddLogString("PreviewRenderEngine.Renderer did not get the render device, no preview");
 					cyclesEngine.Dispose();
@@ -106,6 +134,30 @@ namespace RhinoCyclesCore.RenderEngines
 					RcCore.It.ExitRenderDeviceGate("PreviewRenderEngine.Renderer");
 				}
 			}
+			finally
+			{
+				Monitor.Exit(RcCore.It.PreviewRendererLock);
+			}
+		}
+
+		/// <summary>
+		/// Take <see cref="RcCore.PreviewRendererLock"/>. On the UI thread, wait for a preview that is
+		/// rendering, but not for one that waits for a production render.
+		/// </summary>
+		/// <returns>False when the UI thread gave up.</returns>
+		private static bool EnterPreviewRendererLock(bool onUiThread)
+		{
+			if (!onUiThread)
+			{
+				Monitor.Enter(RcCore.It.PreviewRendererLock);
+				return true;
+			}
+
+			while (!Monitor.TryEnter(RcCore.It.PreviewRendererLock, 50))
+			{
+				if (waitingForRenderDevice || RcCore.It.ProductionRenderWaiting) return false;
+			}
+			return true;
 		}
 
 		/// <summary>
