@@ -80,6 +80,25 @@ namespace RhinoCyclesCore.RenderEngines
 		/// </summary>
 		public void Renderer()
 		{
+			try
+			{
+				RenderOnRenderDevice();
+			}
+			finally
+			{
+				// A render stopped right after CreateSession returns early with its session
+				// alive. Let StopTheRenderer on the main thread finish, then make sure the
+				// session is gone; ReleaseSession waits for one being disposed elsewhere.
+				for (int i = 0; State == State.Stopping && i < 1000; i++) Thread.Sleep(10);
+				RcCore.It.ReleaseSession(Session);
+			}
+		}
+
+		/// <summary>
+		/// The render itself; <see cref="Renderer"/> calls it and releases its session afterwards.
+		/// </summary>
+		private void RenderOnRenderDevice()
+		{
 			RcCore.It.AddLogString("ModalRenderEngine.Renderer entry");
 			RcCore.It.StartLogStopwatch("ModalRenderEngine.Renderer entry", RcCore.StopwatchType.Render);
 			var cyclesEngine = this;
