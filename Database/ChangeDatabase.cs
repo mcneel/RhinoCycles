@@ -1225,7 +1225,7 @@ namespace RhinoCyclesCore.Database
 				var matid = a.MaterialId;
 				var mat = a.RenderMaterial;
 
-				var stat = $"\tHandling mesh instance ({a.InstanceId}). material {mat.Name}. Mesh id {meshid}.";
+				var stat = $"\tHandling mesh instance ({a.InstanceId}). material {mat?.Name}. Mesh id {meshid}.";
 				RcCore.It.AddLogStringIfVerbose(stat);
 
 				if (cyclesDecals != null)
@@ -1309,7 +1309,19 @@ namespace RhinoCyclesCore.Database
 				return;
 			}
 
-			var sh = _shaderConverter.RecordDataToSetupCyclesShader(mat.TopLevelParent as RenderMaterial, LinearWorkflow, matId, BitmapConverter, decals, _doc_serialnr);
+			CyclesShader sh;
+			if (mat == null)
+			{
+				// Material id missing from the change queue's content cache: render with a basic material.
+				using (var defrm = RenderMaterial.CreateBasicMaterial(null, null))
+				{
+					sh = _shaderConverter.RecordDataToSetupCyclesShader(defrm, LinearWorkflow, matId, BitmapConverter, decals, _doc_serialnr);
+				}
+			}
+			else
+			{
+				sh = _shaderConverter.RecordDataToSetupCyclesShader(mat.TopLevelParent as RenderMaterial, LinearWorkflow, matId, BitmapConverter, decals, _doc_serialnr);
+			}
 			sh.InvisibleUnderside = invisibleUnderside;
 			sh.ShadowCatcher = shadowCatcher;
 			_shaderDatabase.AddShader(sh);
