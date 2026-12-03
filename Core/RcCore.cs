@@ -287,21 +287,35 @@ namespace RhinoCyclesCore.Core
 		public void ReleaseSession(Session session)
 		{
 			AddLogStringIfVerbose("ReleaseSession: entry");
-			if(session != null && active_sessions.ContainsKey(session.Id))
+			if (session != null)
 			{
-				AddLogStringIfVerbose($"ReleaseSession: cancel session {session.Id} start");
-				session.QuickCancel();
-				while(!active_sessions.TryRemove(key: session.Id, value: out _))
+				// Two threads can release one session: the first disposes it, the second
+				// waits here until that is done. It stays listed until it is gone, so
+				// Shutdown waits for it too. A new session can get the id of a destroyed
+				// one, so match the object, not just the id.
+				lock (session)
 				{
-					Thread.Sleep(10);
+					if (IsSessionActive(session))
+					{
+						AddLogStringIfVerbose($"ReleaseSession: cancel session {session.Id} start");
+						session.QuickCancel();
+						AddLogStringIfVerbose($"ReleaseSession: cancel session {session.Id} done");
+						AddLogStringIfVerbose($"ReleaseSession: dispose session {session.Id} start");
+						session.Dispose();
+						AddLogStringIfVerbose($"ReleaseSession: dispose session {session.Id} done");
+						((ICollection<KeyValuePair<IntPtr, Session>>)active_sessions).Remove(new KeyValuePair<IntPtr, Session>(session.Id, session));
+					}
 				}
-				AddLogStringIfVerbose($"ReleaseSession: cancel session {session.Id} done");
-				AddLogStringIfVerbose($"ReleaseSession: dispose session {session.Id} start");
-				session.Dispose();
-				AddLogStringIfVerbose($"ReleaseSession: dispose session {session.Id} done");
 			}
 			AddLogStringIfVerbose("ReleaseSession: exit");
 		}
+
+		/// <summary>
+		/// True until <see cref="ReleaseSession"/> has destroyed the session. Check it while holding
+		/// lock(session) to use the session safely.
+		/// </summary>
+		public bool IsSessionActive(Session session) =>
+			session != null && active_sessions.TryGetValue(session.Id, out var listed) && ReferenceEquals(listed, session);
 
 		public void ReleaseActiveSessions()
 		{
