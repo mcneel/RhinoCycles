@@ -206,8 +206,7 @@ namespace RhinoCyclesCore.Core
 			ClearLogQueues();
 			AddLogStringIfVerbose("Shutdown: clear log queues done");
 			StopLogFlusher();
-			logTw.Close();
-			logTw.Dispose();
+			CloseLogFile();
 			RcCore.It.AddLogStringIfVerbose("Shutdown exit\n");
 		}
 
@@ -960,8 +959,26 @@ namespace RhinoCyclesCore.Core
 			int pid = Process.GetCurrentProcess().Id;
 			int salt = rng.Next();
 			string logPath = Path.Combine(DataUserPath, $"RhinoCycles{now:yyyyMMddmmHHss}-{pid}-{salt}.log");
-			logTw = File.CreateText(logPath);
+			try
+			{
+				logTw = File.CreateText(logPath);
+			}
+			catch (Exception)
+			{
+				logTw = null;
+			}
 			StartLogFlusher();
+		}
+
+		// Disposing flushes the buffer, which throws again on a full disk.
+		void CloseLogFile()
+		{
+			try
+			{
+				logTw?.Dispose();
+			}
+			catch (Exception) { }
+			logTw = null;
 		}
 
 		private void InitializeStopwatches()
@@ -1037,12 +1054,18 @@ namespace RhinoCyclesCore.Core
 		{
 			while (_flushLogs)
 			{
-				while (logFlushStrings.Count > 0 && logTw != null)
+				while (logFlushStrings.TryDequeue(out string logstr))
 				{
-					if (logFlushStrings.TryDequeue(out string logstr))
+					if (logTw == null) continue;
+					try
 					{
 						logTw.Write(logstr);
 						logTw.Flush();
+					}
+					catch (Exception)
+					{
+						// E.g. disk full: stop writing the log file, an unhandled exception here ends Rhino.
+						CloseLogFile();
 					}
 				}
 				Thread.Sleep(200);
