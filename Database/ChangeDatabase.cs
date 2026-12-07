@@ -967,9 +967,10 @@ namespace RhinoCyclesCore.Database
 				{
 					// Do not add meshes that have no vertices. Adding them will only
 					// prime Cycles for crashes when shaders are changed later.
-					if (meshdata.Vertices.Count < 3)
+					// Cycles deletes meshes without faces while we still hold pointers to them.
+					if (meshdata.Vertices.Count < 3 || meshdata.Faces.Count == 0)
 					{
-						RcCore.It.AddLogStringIfVerbose($"ApplyMeshChanges. skipping mesh with fewer than 3 vertices {meshguid}+{meshIndex}");
+						RcCore.It.AddLogStringIfVerbose($"ApplyMeshChanges. skipping mesh with fewer than 3 vertices or no faces {meshguid}+{meshIndex}");
 						continue;
 					}
 
