@@ -70,9 +70,10 @@ namespace RhinoCyclesCore.RenderEngines
 				cyclesEngine.IsFallbackRenderDevice = !isReady;
 				#endregion
 
-				if (cyclesEngine.CancelRender)
+				if (cyclesEngine.ShouldBreak)
 				{
 					RcCore.It.AddLogStringIfVerbose("Preview render cancelled. Exit before rendering, 1");
+					cyclesEngine.Dispose();
 					return;
 				}
 
@@ -104,9 +105,10 @@ namespace RhinoCyclesCore.RenderEngines
 				};
 				#endregion
 
-				if (cyclesEngine.CancelRender)
+				if (cyclesEngine.ShouldBreak)
 				{
 					RcCore.It.AddLogStringIfVerbose("Preview render cancelled. Exit before rendering, 2");
+					cyclesEngine.Dispose();
 					return;
 				}
 
@@ -122,6 +124,14 @@ namespace RhinoCyclesCore.RenderEngines
 				cyclesEngine.Session.WaitUntilLocked();
 				cyclesEngine.UploadData();
 				cyclesEngine.Session.Unlock();
+
+				if (cyclesEngine.ShouldBreak)
+				{
+					RcCore.It.AddLogStringIfVerbose("Preview render cancelled. Exit before rendering, 3");
+					RcCore.It.ReleaseSession(cyclesEngine.Session);
+					cyclesEngine.Dispose();
+					return;
+				}
 
 				cyclesEngine.Session.Scene.Integrator.UseAdaptiveSampling = true;
 				cyclesEngine.Session.Scene.Integrator.AdaptiveMinSamples = 3;
@@ -140,6 +150,7 @@ namespace RhinoCyclesCore.RenderEngines
 					pixel_size: pixelSize);
 				cyclesEngine.Session.Start();
 
+				int shownSamples = 0;
 				while (!cyclesEngine.Finished)
 				{
 					if (!cyclesEngine.ShouldBreak)
@@ -153,7 +164,13 @@ namespace RhinoCyclesCore.RenderEngines
 							cyclesEngine.Finished = true;
 						}
 
-						cyclesEngine.UpdatePreview();
+						// Each update runs the post effects, so only update when there are new samples.
+						// The final update happens after the loop.
+						if (!cyclesEngine.Finished && cyclesEngine.RenderedSamples > shownSamples)
+						{
+							shownSamples = cyclesEngine.RenderedSamples;
+							cyclesEngine.UpdatePreview();
+						}
 
 						Thread.Sleep(50);
 					}
@@ -163,6 +180,8 @@ namespace RhinoCyclesCore.RenderEngines
 						cyclesEngine.State = State.Stopping;
 						cyclesEngine.CancelRender = true;
 						cyclesEngine.Finished = true;
+						// The RDK discards a cancelled preview, so skip the final update and bitmap.
+						renderSuccess = false;
 					}
 				}
 				if (renderSuccess)
