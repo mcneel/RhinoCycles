@@ -98,7 +98,8 @@ namespace RhinoCyclesCore
 		/// </summary>
 		public bool CancelRender { get; set; }
 
-		public bool ShouldBreak => CancelRender || State == State.Stopped || State == State.Stopping;
+		// Includes RDK cancelling a preview, so setup stops early too.
+		public bool ShouldBreak => CancelRender || State == State.Stopped || State == State.Stopping || (PreviewEventArgs?.Cancel ?? false);
 
 		public int RenderedSamples { get; set; }
 		public int RenderedTiles { get; set; }

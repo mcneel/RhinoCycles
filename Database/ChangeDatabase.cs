@@ -1756,6 +1756,8 @@ namespace RhinoCyclesCore.Database
 
 #region LIGHT & SUN
 
+		private const uint PreviewBackgroundMapResolution = 512;
+
 		/// <summary>
 		/// Upload all light changes to the Cycles render engine
 		/// </summary>
@@ -1807,6 +1809,10 @@ namespace RhinoCyclesCore.Database
 					case LightType.Distant:
 						light.Size = 0.0f;
 						light.Angle = l.Angle;
+						break;
+					case LightType.Background:
+						// Left at auto, Cycles builds a 4096x2048 importance map for every thumbnail.
+						if (IsPreview) light.MapResolution = PreviewBackgroundMapResolution;
 						break;
 					default:
 						break;
