@@ -317,7 +317,7 @@ Please click the link below for more information.", 69));
 			RenderStarted?.Invoke(sender: this, e: new RenderStartedEventArgs(success: !CancelRender));
 
 			RcCore.It.AddLogString("ViewportRenderEngine.Renderer Session.Start start");
-			Session.Start();
+			RunOnActiveSession(session => session.Start());
 			RcCore.It.AddLogString("ViewportRenderEngine.Renderer Session.Start end");
 
 			State lastState = State.Unset;
@@ -352,11 +352,11 @@ Please click the link below for more information.", 69));
 
 				}
 
-				if (_needReset)
+				if (_needReset && !ShouldBreak)
 				{
 					var size = FullSize;
 					RcCore.It.AddLogString("ViewportRenderEngine.Renderer Session.Reset start");
-					Session.Reset(
+					RunOnActiveSession(session => session.Reset(
 						width: size.Width,
 						height: size.Height,
 						samples: MaxSamples,
@@ -364,7 +364,7 @@ Please click the link below for more information.", 69));
 						full_y: 0,
 						full_width: size.Width,
 						full_height: size.Height,
-						pixel_size: pixelSize);
+						pixel_size: pixelSize));
 					RcCore.It.AddLogString("ViewportRenderEngine.Renderer Session.Reset end");
 					lastRenderedSample = -1;
 					renderingDone = false;
@@ -445,6 +445,23 @@ Please click the link below for more information.", 69));
 			}
 		}
 
+		/// <summary>
+		/// Run action under ReleaseSession's lock, unless the render is stopping or the session is gone.
+		/// Start and Reset clear Cycles' cancel flag, so they must not run after StopTheRenderer cancelled.
+		/// </summary>
+		private void RunOnActiveSession(Action<Session> action)
+		{
+			var session = Session;
+			if (session == null) return;
+			lock (session)
+			{
+				if (!ShouldBreak && RcCore.It.IsSessionActive(session))
+				{
+					action(session);
+				}
+			}
+		}
+
 		public event EventHandler Synchronized;
 
 		public void TriggerSynchronized()
@@ -461,19 +478,33 @@ Please click the link below for more information.", 69));
 		public void Synchronize()
 		{
 			if (Locked) return;
-			if (Session != null && State == State.Uploading)
+			var session = Session;
+			if (session != null && State == State.Uploading)
 			{
 				TriggerStartSynchronizing();
 
-				Session.WaitUntilLocked();
-
-				if (UploadData())
+				// Under ReleaseSession's lock, so StopTheRenderer can't destroy the session while it is used here.
+				lock (session)
 				{
-					State = State.Rendering;
-					_needReset = true;
-				}
+					if (RcCore.It.IsSessionActive(session))
+					{
+						session.WaitUntilLocked();
 
-				Session.Unlock();
+						if (UploadData())
+						{
+							State = State.Rendering;
+							_needReset = true;
+						}
+						else
+						{
+							// Stopped mid-upload: cancel before unlocking, so Cycles doesn't update the partial scene.
+							session.Cancel("Synchronize");
+							_needReset = false;
+						}
+
+						session.Unlock();
+					}
+				}
 
 				if (CancelRender)
 				{

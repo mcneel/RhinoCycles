@@ -341,11 +341,11 @@ namespace RhinoCyclesCore.Database
 					meshChangesList.Add(new Tuple<CyclesMesh, ccl.Mesh>(cyclesMesh, me));
 				}
 
-				bool _uploadMeshData = true;
 				// now upload mesh data in parallel
 				Parallel.ForEach(meshChangesList, meshChange =>
 				{
-					if (!_uploadMeshData) return;
+					// Upload a mesh whole or not at all: Resize leaves its triangles uninitialized.
+					if (_renderEngine.ShouldBreak) return;
 					var cyclesMesh = meshChange.Item1;
 					var me = meshChange.Item2;
 
@@ -356,8 +356,7 @@ namespace RhinoCyclesCore.Database
 						$"Upload mesh {cyclesMesh.MeshId.Item1} [v: {cyclesMesh.Verts.Length / 3}, t: {cyclesMesh.Faces.Length / 3}]";
 					RcCore.It.AddLogStringIfVerbose($"\t\t{stat}");
 
-					// upload, if we get false back we were signalled to stop rendering by user
-					if (!UploadMeshData(me, cyclesMesh)) _uploadMeshData = false;
+					UploadMeshData(me, cyclesMesh);
 				});
 
 				// Mesh-only updates can leave existing Cycles objects with stale IsSolid state and
@@ -380,28 +379,24 @@ namespace RhinoCyclesCore.Database
 		}
 
 		/// <summary>
-		/// Upload mesh data, return false if cancel render is signalled.
+		/// Upload mesh data.
 		/// </summary>
 		/// <param name="me">mesh to upload to</param>
 		/// <param name="cyclesMesh">data to upload from</param>
-		/// <returns>true if uploaded without cancellation, false otherwise</returns>
-		private bool UploadMeshData(CclMesh me, CyclesMesh cyclesMesh)
+		private void UploadMeshData(CclMesh me, CyclesMesh cyclesMesh)
 		{
 			// set raw vertex data
 			var verts = cyclesMesh.Verts;
 			me.SetVerts(ref verts);
-			if (_renderEngine.ShouldBreak) return false;
 			// set the triangles
 			var faces = cyclesMesh.Faces;
 			me.SetVertTris(ref faces, cyclesMesh.VertexNormals != null);
-			if (_renderEngine.ShouldBreak) return false;
 			// set vertex normals
 			if (cyclesMesh.VertexNormals != null)
 			{
 				var vertex_normals = cyclesMesh.VertexNormals;
 				me.SetVertNormals(ref vertex_normals);
 			}
-			if (_renderEngine.ShouldBreak) return false;
 			// set uvs
 			if (cyclesMesh.Uvs?.Count > 0)
 			{
@@ -422,7 +417,6 @@ namespace RhinoCyclesCore.Database
 			}
 			// and finally tag for rebuilding
 			me.TagRebuild();
-			return true;
 		}
 
 		/// <summary>

@@ -486,6 +486,8 @@ namespace RhinoCyclesCore
 		{
 			RcCore.It.AddLogStringIfVerbose("StopTheRenderer entry");
 			State = State.Stopping;
+			// The render thread can overwrite State, but never clears CancelRender.
+			CancelRender = true;
 
 			RcCore.It.AddLogStringIfVerbose("StopTheRenderer, acquire UploadData lock...");
 			// Try to get the lock. If we can't get it, we're still uploading data, so wait
@@ -531,7 +533,6 @@ namespace RhinoCyclesCore
 					RcCore.It.AddLogStringIfVerbose("Session Dispose end");
 				}
 			}
-			CancelRender = true;
 			State = State.Stopped;
 			RcCore.It.AddLogStringIfVerbose("StopTheRenderer exit");
 		}
