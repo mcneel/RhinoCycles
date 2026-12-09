@@ -275,6 +275,7 @@ namespace RhinoCyclesCore.Database
 					if (cob == null) return;
 
 					cob.Transform = cot.Transform;
+					if (cob.Mesh != null) cob.OcsFrame = ObjectOcsFrame(cob.Mesh, cot.Transform);
 					cob.Mesh?.TagRebuild();
 					cob.TagUpdate();
 				});
@@ -1320,6 +1321,63 @@ namespace RhinoCyclesCore.Database
 			return objectXform * jiggleTranslationXform;
 		}
 
+		/// <summary>
+		/// Give the OCS frame for a Cycles object. WCS and WCS box projections sample
+		/// world space positions, and the kernel takes them into OCS with the inverse
+		/// of this frame.
+		///
+		/// The OCS frame recorded for a mesh is in the mesh's own space. For a block
+		/// instance that is block definition space, shared by all instances of the
+		/// block, so compose it with the object's transform. Scale is removed from that
+		/// transform like the display does, the OCS mapping only rotates and translates.
+		/// See RhinoDisplayResources_OGL.cpp. Without an OCS frame only the reflected
+		/// view transform is undone, so the projections see Rhino world coordinates.
+		/// RH-84402.
+		/// </summary>
+		/// <param name="mesh">Cycles mesh the object uses</param>
+		/// <param name="objectTransform">The Cycles object transform</param>
+		/// <returns>OCS to Cycles world transform</returns>
+		private ccl.Transform ObjectOcsFrame(CclMesh mesh, ccl.Transform objectTransform)
+		{
+			// ToRhinoTransform leaves the bottom row zero, which makes it singular.
+			static Rhino.Geometry.Transform Affine(ccl.Transform t)
+			{
+				var rt = t.ToRhinoTransform();
+				rt.M33 = 1.0;
+				return rt;
+			}
+
+			var reflection = _gObTransform;
+			if (!reflection.TryGetInverse(out var reflectionInverse))
+			{
+				reflection = Rhino.Geometry.Transform.Identity;
+				reflectionInverse = Rhino.Geometry.Transform.Identity;
+			}
+
+			var meshOcsFrame = _objectDatabase.MeshOcsFrames.TryGetValue(mesh.GeometryPointer, out var mt) ? mt : ccl.Transform.Identity();
+			var ocsToMesh = Affine(meshOcsFrame);
+			if (ocsToMesh.IsIdentity)
+				return reflection.ToCyclesTransform();
+
+			var meshToWorld = reflectionInverse * Affine(objectTransform);
+			if (!meshToWorld.TryGetInverse(out var worldToMesh))
+				return meshOcsFrame;
+
+			for (int row = 0; row < 3; row++)
+			{
+				var length = Math.Sqrt(worldToMesh[row, 0] * worldToMesh[row, 0] + worldToMesh[row, 1] * worldToMesh[row, 1] + worldToMesh[row, 2] * worldToMesh[row, 2]);
+				if (length <= 0.0)
+					continue;
+				for (int column = 0; column < 3; column++)
+					worldToMesh[row, column] /= length;
+			}
+
+			if (!worldToMesh.TryGetInverse(out var meshToWorldNoScale))
+				return meshOcsFrame;
+
+			return (reflection * meshToWorldNoScale * ocsToMesh).ToCyclesTransform();
+		}
+
 		protected override void ApplyMeshInstanceChanges(List<uint> deleted, List<MeshInstance> addedOrChanged)
 		{
 			RcCore.It.AddLogStringIfVerbose($"ApplyMeshInstanceChanges: Received {deleted.Count} mesh instance deletes");
@@ -2163,18 +2221,7 @@ namespace RhinoCyclesCore.Database
 				if (mesh == null) continue;
 
 
-				ccl.Transform t = _objectDatabase.MeshOcsFrames.ContainsKey(mesh.GeometryPointer) ? _objectDatabase.MeshOcsFrames[mesh.GeometryPointer] : ccl.Transform.Identity();
-
-				if(false && _gObTransform != Rhino.Geometry.Transform.Identity) {
-					var rt = t.ToRhinoTransform();
-					if(rt.TryGetInverse(out Rhino.Geometry.Transform rtinv))
-					{
-						rt = _gObTransform * rtinv;
-					}
-
-					rt = _gObTransform * rt;
-					t = rt.ToCyclesTransform();
-				}
+				ccl.Transform t = ObjectOcsFrame(mesh, ob.Transform);
 
 				// see if we already have an object here.
 				// update it, otherwise create new one

@@ -341,12 +341,18 @@ namespace RhinoCyclesCore
 
 		public static VectorSocket GetProjectionModeOutputSocket(Shader sh, Rhino.Render.TextureProjectionMode projectionMode, Rhino.Render.TextureEnvironmentMappingMode environmentMappingMode, RhinoTextureCoordinateNode texture_coordinates)
 		{
+			// WCS and WCS box project world space positions. Without the transform the
+			// kernel gives object space positions, which for a block instance are block
+			// definition positions. The object's OCS frame takes them on from world
+			// space, see ChangeDatabase.ObjectOcsFrame. RH-84402.
 			if (projectionMode == TextureProjectionMode.WcsBox)
 			{
+				texture_coordinates.UseTransform = true;
 				return texture_coordinates.outs.WcsBox;
 			}
 			else if (projectionMode == TextureProjectionMode.Wcs)
 			{
+				texture_coordinates.UseTransform = true;
 				return texture_coordinates.outs.Object;
 			}
 			else if (projectionMode == TextureProjectionMode.Screen)
