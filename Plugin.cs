@@ -42,8 +42,30 @@ namespace RhinoCycles
 
 		private bool pluginLoaded = false;
 
+		// System32's C runtime, the one Intel's runtime reads; a dev build has another copy in Plug-ins.
+		[System.Runtime.InteropServices.DllImport("ucrtbase.dll", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl, CharSet = System.Runtime.InteropServices.CharSet.Ansi)]
+		[System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+		private static extern int _putenv_s(string name, string value);
+
+		/// <summary>
+		/// Serialize Intel Level Zero calls, which crash the Intel driver when Cycles
+		/// sessions make them concurrently. Intel's runtime reads this from the C runtime's
+		/// environment when ccycles.dll loads it, so it is set here, before Cycles loads.
+		/// </summary>
+		private static void SetGpuRuntimeOptions()
+		{
+			if(!HostUtils.RunningOnWindows)
+				return;
+			if(Environment.GetEnvironmentVariable("ZE_SERIALIZE") != null || Environment.GetEnvironmentVariable("UR_L0_SERIALIZE") != null)
+				return;
+			// The older Intel runtime reads ZE_SERIALIZE, the newer one UR_L0_SERIALIZE.
+			_putenv_s("ZE_SERIALIZE", "1");
+			_putenv_s("UR_L0_SERIALIZE", "1");
+		}
+
 		protected override LoadReturnCode OnLoad(ref string errorMessage)
 		{
+			SetGpuRuntimeOptions();
 			string os = HostUtils.RunningOnWindows ? "Windows" : "MacOS";
 			if(!pluginLoaded) {
 				var dataPath = SettingsDirectory;
