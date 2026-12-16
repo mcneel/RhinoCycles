@@ -290,6 +290,9 @@ namespace RhinoCyclesCore.Materials
 
 			if (look != null)
 				look.BaseColorImage = look.BaseColorImage ?? known.Image;
+			// Only the base colour shows its image; elsewhere an image is unknown, as a procedural is.
+			else if (known.Image != null)
+				return Numbers(graph.Value(node, socket) ?? Default(graph, node, socket), 3, 0.8f);
 			return known.Rgb;
 		}
 
@@ -318,12 +321,17 @@ namespace RhinoCyclesCore.Materials
 					return Mix(Col("color1"), Col("color2"), Clamp(Number(graph, from, "fac")));
 				case "mix_color":
 					return Mix(Col("a"), Col("b"), Clamp(Number(graph, from, "fac")));
+				case "gamma":
+				{
+					var gamma = Number(graph, from, "gamma");
+					return Col("color").Select(c => c > 0f ? (float)Math.Pow(c, gamma) : c).ToArray();
+				}
 				case "hsv":
 				case "invert":
-				case "gamma":
 				case "brightness_contrast":
 				case "rgb_curves":
 				case "normal_map":
+				case "rhino_texture_adjustment_texture":
 					return Col(graph.NodeType(from) == "rgb_curves" ? "value" : "color");
 				default:
 					// Procedural textures and the like: the input's own value is the best guess, else

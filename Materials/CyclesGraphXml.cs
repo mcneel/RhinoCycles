@@ -183,6 +183,14 @@ namespace RhinoCyclesCore.Materials
 		}
 
 		/// <summary>
+		/// The names of the nodes of a Cycles node type.
+		/// </summary>
+		internal IEnumerable<string> NodesOfType(string type)
+		{
+			return _nodes.Keys.Where(node => NodeType(node) == type).ToList();
+		}
+
+		/// <summary>
 		/// A node's value for an input, or null if the XML leaves it at Cycles' default.
 		/// </summary>
 		internal string Value(string node, string socket)
@@ -221,15 +229,29 @@ namespace RhinoCyclesCore.Materials
 		/// </summary>
 		internal string WithValue(string node, string socket, string value)
 		{
-			if (node != null && _nodes.TryGetValue(node, out var element))
-			{
-				var attribute = FindAttribute(element, socket);
-				if (attribute != null)
-					attribute.Value = value;
-				else
-					element.Add(new XAttribute(socket, value));
-			}
+			SetValue(node, socket, value);
+			return Xml();
+		}
 
+		/// <summary>
+		/// Set a node's value for an input.
+		/// </summary>
+		internal void SetValue(string node, string socket, string value)
+		{
+			if (node == null || !_nodes.TryGetValue(node, out var element))
+				return;
+			var attribute = FindAttribute(element, socket);
+			if (attribute != null)
+				attribute.Value = value;
+			else
+				element.Add(new XAttribute(socket, value));
+		}
+
+		/// <summary>
+		/// The whole graph, one element per line as Material Output writes it.
+		/// </summary>
+		internal string Xml()
+		{
 			var xml = new StringBuilder();
 			foreach (var child in _root.Nodes())
 				xml.AppendLine(child.ToString(SaveOptions.DisableFormatting));

@@ -35,7 +35,7 @@ namespace RhinoCyclesCore.Shaders
 	public class RhinoFullNxt : RhinoShader
 	{
 		// Tuned factor to align Cycles bump strength with the viewport display.
-		private const float DisplayBumpMatchFactor = 0.2f;
+		internal const float DisplayBumpMatchFactor = 0.2f;
 
 		public RhinoFullNxt(Session client, CyclesShader intermediate) : this(client, intermediate, null, intermediate.Front.Name, true)
 		{

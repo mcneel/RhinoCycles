@@ -29,6 +29,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using StdCS = Rhino.Render.RenderMaterial.StandardChildSlots;
 
 namespace RhinoCyclesCore.Materials
 {
@@ -200,6 +201,65 @@ namespace RhinoCyclesCore.Materials
 			if (graph == null && !materialFile)
 				return text;
 			return string.IsNullOrWhiteSpace(graph) ? EmptyGraphXml : graph;
+		}
+
+		/* Files the graph reads, by node. */
+		private static IEnumerable<(string Node, string File)> GraphFiles(CyclesGraphXml graph)
+		{
+			foreach (var type in new[] { "image_texture", "environment_texture", "ies_light" })
+			{
+				foreach (var node in graph.NodesOfType(type))
+				{
+					var file = graph.Value(node, "filename");
+					if (!string.IsNullOrWhiteSpace(file))
+						yield return (node, file);
+				}
+			}
+		}
+
+		/* The file, else where Rhino finds it, unpacking embedded files; null if not found. */
+		private static string FoundFile(string file, Rhino.RhinoDoc doc)
+		{
+			if (string.IsNullOrWhiteSpace(file))
+				return null;
+			if (System.IO.File.Exists(file))
+				return file;
+			var found = doc == null ? null : Rhino.Render.Utilities.FindFile(doc, file, true);
+			return !string.IsNullOrEmpty(found) && System.IO.File.Exists(found) ? found : null;
+		}
+
+		/* The graph with missing files replaced by where Rhino finds them. */
+		private static string WithFoundFiles(string xml, Rhino.RhinoDoc doc)
+		{
+			var graph = doc == null ? null : CyclesGraphXml.Parse(GraphToRender(xml));
+			if (graph == null)
+				return xml;
+
+			var changed = false;
+			foreach (var (node, file) in GraphFiles(graph).ToList())
+			{
+				var path = FoundFile(file, doc);
+				if (path != null && path != file)
+				{
+					graph.SetValue(node, "filename", path);
+					changed = true;
+				}
+			}
+			return changed ? graph.Xml() : xml;
+		}
+
+		/// <summary>
+		/// The graph's files, so Save textures embeds them.
+		/// </summary>
+		public override IEnumerable<string> FilesToEmbed
+		{
+			get
+			{
+				var graph = CyclesGraphXml.Parse(GraphToRender(Fields.TryGetValue(GraphXmlField, out string xml) ? xml : string.Empty));
+				if (graph == null)
+					return Enumerable.Empty<string>();
+				return GraphFiles(graph).Select(f => f.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+			}
 		}
 
 		/// <summary>
@@ -551,8 +611,7 @@ namespace RhinoCyclesCore.Materials
 
 		/// <summary>
 		/// Changing another material to Node-Based starts the graph from that material: a Principled
-		/// BSDF from its physically based values, see <see cref="GraphFromMaterial"/>. Textures are
-		/// not carried over.
+		/// BSDF from its physically based values and image textures, see <see cref="GraphFromMaterial"/>.
 		/// </summary>
 		public override MatchDataResult MatchData(RenderContent oldContent)
 		{
@@ -580,10 +639,7 @@ namespace RhinoCyclesCore.Materials
 		private const double DielectricIor = 1.5;
 
 		/// <summary>
-		/// A Principled BSDF graph from a material's physically based values. A physically based
-		/// material converts as RhinoFullNxt converts it for Raytraced; any other goes through
-		/// Rhino's physically based version of it, which is not what Raytraced renders, with its
-		/// emission colour at strength 1.
+		/// A Principled BSDF graph from a material, as RhinoFullNxt converts it for Raytraced.
 		/// </summary>
 		private static string GraphFromMaterial(RenderMaterial old)
 		{
@@ -604,10 +660,17 @@ namespace RhinoCyclesCore.Materials
 			double[] Mix(double[] a, double[] b, double t) => new[] { a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]) };
 			double[] Tint(double amount, double[] colour) => Mix(new[] { 1.0, 1.0, 1.0 }, colour, Clamp(amount));
 
+			var nodes = new List<XElement>();
+			var links = new List<(string From, string To)>();
+			var textures = new GraphTextures(old, doc, gamma, nodes, links);
+
 			var productPreset = doc != null &&
 				RenderPresetHelpers.ProductPreset(Utilities.GetEngineDocumentSettings(doc.RuntimeSerialNumber)) == RenderPresetHelpers.Presets.Product;
 			if (productPreset && wasPhysicallyBased && CyclesShader.WhatMaterial(old, material) == CyclesShader.ProbableMaterial.Gem)
+			{
+				textures.ReportLeftOut();
 				return GemGraph(Linear(pbr.BaseColor), Clamp(pbr.OpacityRoughness), pbr.OpacityIOR);
+			}
 
 			var transmission = Clamp(1.0 - pbr.Opacity);
 			var subsurface = Clamp(pbr.Subsurface);
@@ -671,13 +734,108 @@ namespace RhinoCyclesCore.Materials
 			}
 
 			// Anisotropy follows the UV map's tangent, as in Raytraced.
-			var nodes = new List<XElement>
-			{
-				new XElement("tangent", new XAttribute("name", "uv_tangent"), new XAttribute("direction_type", "uv_map"), new XAttribute("attribute", "uvmap1")),
-				node,
-			};
-			var links = new List<(string From, string To)> { ("uv_tangent tangent", "principled_bsdf tangent") };
+			nodes.Add(new XElement("tangent", new XAttribute("name", "uv_tangent"), new XAttribute("direction_type", "uv_map"), new XAttribute("attribute", "uvmap1")));
+			nodes.Add(node);
+			links.Add(("uv_tangent tangent", "principled_bsdf tangent"));
 			var surface = "principled_bsdf BSDF";
+
+			var baseTexture = textures.Colour("base_color", StdCS.PbrBaseColor, StdCS.Diffuse, pbr.BaseColor, out var baseAlpha);
+			if (baseTexture != null)
+			{
+				var sssWeight = subsurface * (1.0 - transmission);
+				if (sssWeight > 0.0)
+				{
+					nodes.Add(new XElement("mix_color", new XAttribute("name", "subsurface_color_mix"),
+						new XAttribute("fac", Format(sssWeight)), new XAttribute("b", Format(Linear(pbr.SubsurfaceScatteringColor)))));
+					links.Add((baseTexture, "subsurface_color_mix a"));
+					links.Add(("subsurface_color_mix result", "principled_bsdf base_color"));
+				}
+				else
+					links.Add((baseTexture, "principled_bsdf base_color"));
+			}
+
+			foreach (var (key, slot, value, input) in new[]
+			{
+				("metallic", StdCS.PbrMetallic, Clamp(pbr.Metallic), "metallic"),
+				("specular", StdCS.PbrSpecular, pbr.Specular, "specular_ior_level"),
+				("sheen", StdCS.PbrSheen, Clamp(pbr.Sheen), "sheen_weight"),
+				("coat_roughness", StdCS.PbrClearcoatRoughness, Clamp(pbr.ClearcoatRoughness), "coat_roughness"),
+				("anisotropic", StdCS.PbrAnisotropic, Clamp(pbr.Anisotropic), "anisotropic"),
+				("anisotropic_rotation", StdCS.PbrAnisotropicRotation, pbr.AnisotropicRotation, "anisotropic_rotation"),
+			})
+			{
+				var output = textures.Value(key, slot, value);
+				if (output != null)
+					links.Add((output, "principled_bsdf " + input));
+			}
+
+			var roughnessTexture = textures.Value("roughness", StdCS.PbrRoughness, Clamp(pbr.Roughness));
+			if (roughnessTexture != null)
+			{
+				if (transmission > 0.0)
+				{
+					nodes.Add(new XElement("mix_float", new XAttribute("name", "roughness_transmission_mix"),
+						new XAttribute("fac", Format(transmission)), new XAttribute("b", Format(Clamp(pbr.OpacityRoughness)))));
+					links.Add((roughnessTexture, "roughness_transmission_mix a"));
+					links.Add(("roughness_transmission_mix result", "principled_bsdf roughness"));
+				}
+				else
+					links.Add((roughnessTexture, "principled_bsdf roughness"));
+			}
+
+			var coatTexture = textures.Value("coat", StdCS.PbrClearcoat, Clamp(pbr.Clearcoat));
+			if (coatTexture != null)
+			{
+				nodes.Add(new XElement("math", new XAttribute("name", "coat_weight"), new XAttribute("math_type", "multiply"), new XAttribute("value2", Format(0.25))));
+				links.Add((coatTexture, "coat_weight value1"));
+				links.Add(("coat_weight value", "principled_bsdf coat_weight"));
+			}
+
+			if (wasPhysicallyBased && strength > 0.0)
+			{
+				// An emission texture over black emits white, as in Raytraced.
+				var e = pbr.Emission;
+				var over = new Rhino.Display.Color4f((float)(e.R / strength), (float)(e.G / strength), (float)(e.B / strength), 1f);
+				if (over.R <= 0f && over.G <= 0f && over.B <= 0f)
+					over = Rhino.Display.Color4f.White;
+				var emissionTexture = textures.Colour("emission", StdCS.PbrEmission, StdCS.PbrEmission, over, out _);
+				if (emissionTexture != null)
+				{
+					links.Add((emissionTexture, "principled_bsdf emission_color"));
+					// The display look takes the flat colour.
+					node.SetAttributeValue("emission_color", Format(emission));
+					node.SetAttributeValue("emission_strength", Format(strength));
+				}
+			}
+			else
+				textures.Skip(StdCS.PbrEmission);
+
+			var bump = textures.Normal("bump", StdCS.Bump);
+			if (bump != null)
+				links.Add((bump, "principled_bsdf normal"));
+			var coatBump = textures.Normal("coat_bump", StdCS.PbrClearcoatBump);
+			if (coatBump != null)
+				links.Add((coatBump, "principled_bsdf coat_normal"));
+
+			// Raytraced takes the base colour texture's alpha as base alpha + alpha - 1.
+			var alphaTexture = textures.Value("alpha", StdCS.PbrAlpha, alpha);
+			if (baseAlpha != null && pbr.UseBaseColorTextureAlphaForObjectAlphaTransparencyTexture)
+			{
+				if (alphaTexture == null && alpha >= 1.0)
+					alphaTexture = baseAlpha;
+				else
+				{
+					nodes.Add(new XElement("math", new XAttribute("name", "object_alpha_sum"), new XAttribute("math_type", "add"), new XAttribute("value2", Format(alpha))));
+					nodes.Add(new XElement("math", new XAttribute("name", "object_alpha"), new XAttribute("math_type", "subtract"), new XAttribute("value2", Format(1.0))));
+					links.Add((baseAlpha, "object_alpha_sum value1"));
+					if (alphaTexture != null)
+						links.Add((alphaTexture, "object_alpha_sum value2"));
+					links.Add(("object_alpha_sum value", "object_alpha value1"));
+					alphaTexture = "object_alpha value";
+				}
+			}
+			if (alphaTexture != null && !colouredShadow)
+				links.Add((alphaTexture, "principled_bsdf alpha"));
 
 			if (colouredShadow)
 			{
@@ -694,19 +852,24 @@ namespace RhinoCyclesCore.Materials
 				links.Add(("coloured_shadow_switch value", "coloured_shadow_mix fac"));
 				links.Add(("principled_bsdf BSDF", "coloured_shadow_mix closure1"));
 				links.Add(("coloured_shadow BSDF", "coloured_shadow_mix closure2"));
+				if (baseTexture != null)
+					links.Add((baseTexture, "coloured_shadow color"));
 				surface = "coloured_shadow_mix closure";
 
-				if (alpha < 1.0)
+				if (alpha < 1.0 || alphaTexture != null)
 				{
 					nodes.Add(new XElement("transparent_bsdf", new XAttribute("name", "alpha_cutter"), new XAttribute("color", "1 1 1")));
 					nodes.Add(new XElement("mix_closure", new XAttribute("name", "alpha_cutter_mix"), new XAttribute("fac", Format(alpha))));
 					links.Add(("alpha_cutter BSDF", "alpha_cutter_mix closure1"));
 					links.Add((surface, "alpha_cutter_mix closure2"));
+					if (alphaTexture != null)
+						links.Add((alphaTexture, "alpha_cutter_mix fac"));
 					surface = "alpha_cutter_mix closure";
 				}
 			}
 			links.Add((surface, "output surface"));
 
+			textures.ReportLeftOut();
 			return GraphXml(nodes, links);
 		}
 
@@ -748,6 +911,393 @@ namespace RhinoCyclesCore.Materials
 				("gem_final_mix closure", "output surface"),
 			};
 			return GraphXml(nodes, links);
+		}
+
+		/// <summary>
+		/// A material's image textures as Image Texture nodes, sampled as Raytraced samples them.
+		/// </summary>
+		private sealed class GraphTextures
+		{
+			/* The Bump node's default filter width, which Raytraced keeps. */
+			private const double BumpFilterWidth = 0.1;
+
+			private readonly RenderMaterial _material;
+			private readonly Rhino.RhinoDoc _doc;
+			private readonly double _gamma;
+			private readonly List<XElement> _nodes;
+			private readonly List<(string From, string To)> _links;
+			private readonly HashSet<string> _shared = new HashSet<string>(StringComparer.Ordinal);
+			// Textures carried over or skipped.
+			private readonly HashSet<Guid> _used = new HashSet<Guid>();
+			private readonly List<string> _missing = new List<string>();
+
+			/* An image's colour and, unless it is 1 throughout, its alpha. */
+			private sealed class Sample
+			{
+				public string Colour;
+				public string Alpha;
+				public bool RhinoCoordinates;
+			}
+
+			public GraphTextures(RenderMaterial material, Rhino.RhinoDoc doc, double gamma, List<XElement> nodes, List<(string From, string To)> links)
+			{
+				_material = material;
+				_doc = doc;
+				_gamma = gamma;
+				_nodes = nodes;
+				_links = links;
+			}
+
+			/* A colour slot's texture, else fallback's, over its value; null if none. */
+			public string Colour(string key, StdCS slot, StdCS fallback, Rhino.Display.Color4f value, out string alpha)
+			{
+				alpha = null;
+				var texture = Texture(slot, out var amount) ?? (fallback != slot ? Texture(fallback, out amount) : null);
+				var image = texture == null ? null : Image(key, texture);
+				if (image == null)
+					return null;
+				alpha = image.Alpha;
+
+				var output = Over(key, "mix_color", Format(value.R, value.G, value.B), image, amount);
+				if (_gamma == 1.0)
+					return output;
+				var gamma = key + "_gamma";
+				_nodes.Add(new XElement("gamma", new XAttribute("name", gamma), new XAttribute("gamma", Format(_gamma))));
+				_links.Add((output, gamma + " color"));
+				return gamma + " color";
+			}
+
+			/* A value slot's texture over its value; null if none. */
+			public string Value(string key, StdCS slot, double value)
+			{
+				var texture = Texture(slot, out var amount);
+				var image = texture == null ? null : Image(key, texture);
+				return image == null ? null : Over(key, "mix_float", Format(value), image, amount);
+			}
+
+			/* The normal a bump or normal map texture gives; null if none. */
+			public string Normal(string key, StdCS slot)
+			{
+				var texture = Texture(slot, out var amount);
+				var image = texture == null ? null : Image(key, texture);
+				if (image == null)
+					return null;
+
+				var settings = RcCore.It.AllSettings;
+				if (texture.IsNormalMap())
+				{
+					var normalMap = key + "_normal_map";
+					_nodes.Add(new XElement("normal_map", new XAttribute("name", normalMap), new XAttribute("attribute", UvMapName(texture)),
+						new XAttribute("strength", Format(amount * settings.NormalStrengthFactor))));
+					_links.Add((image.Colour, normalMap + " color"));
+					return normalMap + " normal";
+				}
+
+				var bump = key;
+				var element = new XElement("bump", new XAttribute("name", bump),
+					new XAttribute("strength", Format(Math.Abs(amount) * settings.BumpStrengthFactor * Shaders.RhinoFullNxt.DisplayBumpMatchFactor)));
+				// A UV map node steps bump samples by the filter width: use 1 and scale the distance.
+				if (image.RhinoCoordinates)
+					element.Add(new XAttribute("distance", Format(settings.BumpDistance)));
+				else
+					element.Add(new XAttribute("distance", Format(settings.BumpDistance / BumpFilterWidth)), new XAttribute("filter_width", Format(1.0)));
+				if (amount < 0.0)
+					element.Add(new XAttribute("invert", "true"));
+				_nodes.Add(element);
+				_links.Add((image.Colour, bump + " height"));
+				return bump + " normal";
+			}
+
+			/* Leaves a slot's texture out of the left-out report. */
+			public void Skip(StdCS slot)
+			{
+				var texture = _material.GetTextureFromUsage(slot);
+				if (texture != null)
+					_used.Add(texture.Id);
+			}
+
+			/* Names textures that did not carry over, and missing image files, on the command line. */
+			public void ReportLeftOut()
+			{
+				var names = new List<string>();
+				for (var child = _material.FirstChild; child != null; child = child.NextSibling)
+				{
+					if (child is RenderTexture texture && !_used.Contains(texture.Id) && _material.ChildSlotOn(texture.ChildSlotName))
+						names.Add(string.IsNullOrEmpty(texture.Name) ? texture.TypeName : texture.Name);
+				}
+				if (names.Count > 0)
+					Rhino.RhinoApp.WriteLine(string.Format(LOC.STR("The Node-Based graph leaves out these textures, which Change Type cannot carry over yet: {0}"), string.Join(", ", names)));
+				if (_missing.Count > 0)
+					Rhino.RhinoApp.WriteLine(string.Format(LOC.STR("The Node-Based graph uses these image files, which cannot be found: {0}"), string.Join(", ", _missing)));
+			}
+
+			/* The texture switched on in a slot, or null, and its amount. */
+			private RenderTexture Texture(StdCS slot, out double amount)
+			{
+				amount = 0.0;
+				var texture = _material.GetTextureFromUsage(slot);
+				if (texture == null || !_material.GetTextureOnFromUsage(slot))
+					return null;
+				amount = _material.GetTextureAmountFromUsage(slot) / 100.0;
+				return texture;
+			}
+
+			/* An Image Texture node for the texture; null if it is not an image file on a supported projection. */
+			private Sample Image(string key, RenderTexture texture)
+			{
+				var fields = texture.Fields;
+				if ((texture.TypeId != ContentUuids.BitmapTextureType && texture.TypeId != ContentUuids.SimpleBitmapTextureType) ||
+				    !fields.TryGetValue("filename", out string file) || string.IsNullOrWhiteSpace(file))
+					return null;
+
+				var vector = Coordinates(key, texture, out var rhinoCoordinates);
+				if (vector == null)
+					return null;
+
+				// A missing file stays, magenta as in Raytraced.
+				var found = FoundFile(file, _doc);
+				if (found == null)
+				{
+					found = file;
+					if (!_missing.Contains(file))
+						_missing.Add(file);
+				}
+
+				var useAlpha = !fields.TryGetValue("use-alpha-channel", out bool alphaChannel) || alphaChannel;
+				if (fields.TryGetValue("alpha-transparency", out bool alphaTransparency))
+					useAlpha |= alphaTransparency;
+				var clipped = texture.GetWrapType() != TextureWrapType.Repeating;
+
+				var name = key + "_texture";
+				var image = new XElement("image_texture", new XAttribute("name", name),
+					new XAttribute("filename", found),
+					// Colours get the document's gamma instead, as in Raytraced.
+					new XAttribute("colorspace", "data"),
+					new XAttribute("interpolation", !fields.TryGetValue("filter", out bool filter) || filter ? "cubic" : "closest"));
+				if (clipped)
+					image.Add(new XAttribute("extension", "black"));
+				if (!useAlpha)
+					image.Add(new XAttribute("alpha_type", "ignore"));
+				if (fields.TryGetValue("mirror-alternate-tiles", out bool alternate) && alternate)
+					image.Add(new XAttribute("alternate_tiles", "true"));
+
+				_nodes.Add(image);
+				_links.Add((vector, name + " vector"));
+				_used.Add(texture.Id);
+
+				// Raytraced mixes by the alpha, which is 0 outside a clipped image even when ignored.
+				var alpha = useAlpha || clipped ? name + " alpha" : null;
+				if (fields.TryGetValue("has-transparent-color", out bool masked) && masked)
+					alpha = Mask(key, texture, name + " color", name + " alpha");
+				return new Sample { Colour = Adjusted(key, texture, name + " color"), Alpha = alpha, RhinoCoordinates = rhinoCoordinates };
+			}
+
+			/* Where the texture is sampled: Rhino's coordinates, or a UV map for a later mapping channel. */
+			private string Coordinates(string key, RenderTexture texture, out bool rhinoCoordinates)
+			{
+				rhinoCoordinates = true;
+				string source;
+				switch (texture.GetProjectionMode())
+				{
+					case TextureProjectionMode.MappingChannel when texture.GetMappingChannel() <= 1:
+						source = RhinoCoordinates() + " uv";
+						break;
+					case TextureProjectionMode.MappingChannel:
+						var uvMap = UvMapName(texture);
+						source = "texture_" + uvMap;
+						if (_shared.Add(source))
+							_nodes.Add(new XElement("uvmap", new XAttribute("name", source), new XAttribute("attribute", uvMap)));
+						source += " uv";
+						rhinoCoordinates = false;
+						break;
+					case TextureProjectionMode.Wcs:
+						source = RhinoCoordinates() + " object";
+						break;
+					case TextureProjectionMode.WcsBox:
+						source = RhinoCoordinates() + " wcsbox";
+						break;
+					default:
+						return null;
+				}
+
+				var mapping = Mapping(key + "_mapping", texture);
+				if (mapping == null)
+					return source;
+				_nodes.Add(mapping);
+				_links.Add((source, key + "_mapping vector"));
+				return key + "_mapping vector";
+			}
+
+			/* Rhino's texture coordinates, with WCS in object space, as Raytraced sets them. */
+			private string RhinoCoordinates()
+			{
+				const string name = "texture_coordinates";
+				if (_shared.Add(name))
+					_nodes.Add(new XElement("rhino_texture_coordinate", new XAttribute("name", name)));
+				return name;
+			}
+
+			/// <summary>
+			/// A Mapping node for repeat, offset and rotation, or null. Rhino maps p to S R (p - offset);
+			/// Cycles' Texture mapping takes the offset, R transposed and 1 / repeat.
+			/// </summary>
+			private static XElement Mapping(string name, RenderTexture texture)
+			{
+				var m = texture.LocalMappingTransform;
+				var repeat = texture.GetRepeat();
+				var r = new[] { repeat.X, repeat.Y, repeat.Z };
+				if (Math.Abs(r[0]) < 1e-12 || Math.Abs(r[1]) < 1e-12)
+					return null;
+
+				// R is m's rows over the repeat; the offset is -R^T S^-1 times m's translation. A flat
+				// repeat, as 2D textures have, leaves R's last row to the others; image lookups ignore z.
+				var flat = Math.Abs(r[2]) < 1e-9;
+				var rotation = new double[3, 3];
+				var offset = new double[3];
+				for (var i = 0; i < 3; i++)
+				{
+					for (var j = 0; j < 3; j++)
+					{
+						if (i == 2 && flat)
+						{
+							rotation[i, j] = rotation[0, (j + 1) % 3] * rotation[1, (j + 2) % 3] - rotation[0, (j + 2) % 3] * rotation[1, (j + 1) % 3];
+							continue;
+						}
+						rotation[i, j] = m[i, j] / r[i];
+						offset[j] -= rotation[i, j] * m[i, 3] / r[i];
+					}
+				}
+				if (flat)
+					r[2] = 1.0;
+
+				// Cycles' Euler angles, R = Rz Ry Rx, of R transposed.
+				double Rt(int i, int j) => rotation[j, i];
+				var sinY = Math.Max(-1.0, Math.Min(1.0, -Rt(2, 0)));
+				var y = Math.Asin(sinY);
+				double x, z;
+				if (Math.Abs(sinY) < 0.99999)
+				{
+					x = Math.Atan2(Rt(2, 1), Rt(2, 2));
+					z = Math.Atan2(Rt(1, 0), Rt(0, 0));
+				}
+				else
+				{
+					x = 0.0;
+					z = Math.Atan2(-Rt(0, 1), Rt(1, 1));
+				}
+
+				var scale = new[] { 1.0 / r[0], 1.0 / r[1], 1.0 / r[2] };
+				bool Zero(double v) => Math.Abs(v) < 1e-9;
+				if (offset.All(Zero) && Zero(x) && Zero(y) && Zero(z) && scale.All(s => Zero(s - 1.0)))
+					return null;
+
+				return new XElement("mapping", new XAttribute("name", name), new XAttribute("mapping_type", "texture"),
+					new XAttribute("location", Precise(offset)),
+					new XAttribute("rotation", Precise(x, y, z)),
+					new XAttribute("scale", Precise(scale)));
+			}
+
+			/* The image's alpha, cut where it matches the transparent colour, as Raytraced masks it. */
+			private string Mask(string key, RenderTexture texture, string colour, string alpha)
+			{
+				var fields = texture.Fields;
+				var maskColour = fields.TryGetValue("transparent-color", out Rhino.Display.Color4f c) ? c : Rhino.Display.Color4f.White;
+				var sensitivity = fields.TryGetValue("transparent-color-sensitivity", out double s) ? s : 0.0;
+				// Raytraced compares the image with the colour made linear.
+				var mask = ccl.float4.SrgbToLinear(new ccl.float4(maskColour.R, maskColour.G, maskColour.B, 1f));
+
+				var difference = key + "_mask_difference";
+				var absolute = key + "_mask_absolute";
+				var mean = key + "_mask_mean";
+				var keep = key + "_mask";
+				var masked = key + "_masked_alpha";
+				_nodes.Add(new XElement("vector_math", new XAttribute("name", difference), new XAttribute("math_type", "subtract"), new XAttribute("vector2", Format(mask.x, mask.y, mask.z))));
+				_nodes.Add(new XElement("vector_math", new XAttribute("name", absolute), new XAttribute("math_type", "absolute")));
+				_nodes.Add(new XElement("vector_math", new XAttribute("name", mean), new XAttribute("math_type", "dot_product"), new XAttribute("vector2", Format(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))));
+				_nodes.Add(new XElement("math", new XAttribute("name", keep), new XAttribute("math_type", "less_than"), new XAttribute("value1", Format(sensitivity))));
+				_nodes.Add(new XElement("math", new XAttribute("name", masked), new XAttribute("math_type", "multiply")));
+				_links.Add((colour, difference + " vector1"));
+				_links.Add((difference + " vector", absolute + " vector1"));
+				_links.Add((absolute + " vector", mean + " vector1"));
+				_links.Add((mean + " value", keep + " value2"));
+				_links.Add((alpha, masked + " value1"));
+				_links.Add((keep + " value", masked + " value2"));
+				return masked + " value";
+			}
+
+			/* The image's colour through the texture's adjustments, as Raytraced applies them. */
+			private string Adjusted(string key, RenderTexture texture, string colour)
+			{
+				var fields = texture.Fields;
+				bool On(string field) => fields.TryGetValue(field, out bool on) && on;
+				float Number(string field, float fallback) => fields.TryGetValue(field, out double v) ? (float)v : fallback;
+
+				var grayscale = On("rdk-texture-adjust-grayscale");
+				var invert = On("rdk-texture-adjust-invert");
+				var clamp = On("rdk-texture-adjust-clamp");
+				var scaleToClamp = On("rdk-texture-adjust-scale-to-clamp");
+				var multiplier = Number("rdk-texture-adjust-multiplier", 1f);
+				var clampMin = Number("rdk-texture-adjust-clamp-min", 0f);
+				var clampMax = Number("rdk-texture-adjust-clamp-max", 1f);
+				var gain = Number("rdk-texture-adjust-gain", 0.5f);
+				var gamma = Number("rdk-texture-adjust-gamma", 1f);
+				var saturation = Number("rdk-texture-adjust-saturation", 1f);
+				var hueShift = Number("rdk-texture-adjust-hue-shift", 0f);
+				if (!grayscale && !invert && !clamp && !scaleToClamp && multiplier == 1f && clampMin == 0f && clampMax == 1f &&
+				    gain == 0.5f && gamma == 1f && saturation == 1f && hueShift == 0f)
+					return colour;
+
+				string Bool(bool b) => b ? "true" : "false";
+				var name = key + "_adjustment";
+				_nodes.Add(new XElement("rhino_texture_adjustment_texture", new XAttribute("name", name),
+					new XAttribute("grayscale", Bool(grayscale)), new XAttribute("invert", Bool(invert)),
+					new XAttribute("clamp", Bool(clamp)), new XAttribute("scale_to_clamp", Bool(scaleToClamp)),
+					new XAttribute("multiplier", Format(multiplier)), new XAttribute("clamp_min", Format(clampMin)),
+					new XAttribute("clamp_max", Format(clampMax)), new XAttribute("gain", Format(gain)),
+					new XAttribute("gamma", Format(gamma)), new XAttribute("saturation", Format(saturation)),
+					new XAttribute("hue_shift", Format(hueShift)), new XAttribute("is_hdr", Bool(texture.IsHdrCapable()))));
+				_links.Add((colour, name + " color"));
+
+				// As a colour, number inputs take the vector's luminance, as in Raytraced.
+				var asColour = key + "_adjusted";
+				_nodes.Add(new XElement("gamma", new XAttribute("name", asColour), new XAttribute("gamma", Format(1.0))));
+				_links.Add((name + " out_color", asColour + " color"));
+				return asColour + " color";
+			}
+
+			/* Rhino's UV map for the texture's mapping channel, as CyclesTextureImage names it. */
+			private static string UvMapName(RenderTexture texture) => $"uvmap{Math.Max(texture.GetMappingChannel(), 1)}";
+
+			/* The image over a slot's value by the amount and its alpha, as Raytraced mixes them. */
+			private string Over(string key, string mixType, string value, Sample image, double amount)
+			{
+				amount = Clamp(amount);
+				if (amount >= 1.0 && image.Alpha == null)
+					return image.Colour;
+
+				var mix = key + "_mix";
+				var element = new XElement(mixType, new XAttribute("name", mix), new XAttribute("a", value));
+				_nodes.Add(element);
+				_links.Add((image.Colour, mix + " b"));
+				if (image.Alpha == null)
+					element.Add(new XAttribute("fac", Format(amount)));
+				else if (amount >= 1.0)
+					_links.Add((image.Alpha, mix + " fac"));
+				else
+				{
+					var weight = key + "_mix_weight";
+					_nodes.Add(new XElement("math", new XAttribute("name", weight), new XAttribute("math_type", "multiply"), new XAttribute("value2", Format(amount))));
+					_links.Add((image.Alpha, weight + " value1"));
+					_links.Add((weight + " value", mix + " fac"));
+				}
+				return mix + " result";
+			}
+
+			/* The nine digits that keep a float, for coordinates far from the origin. */
+			private static string Precise(params double[] values)
+			{
+				return string.Join(" ", values.Select(v => v.ToString("G9", CultureInfo.InvariantCulture)));
+			}
 		}
 
 		private static string GraphXml(IEnumerable<XElement> nodes, IEnumerable<(string From, string To)> links)
@@ -803,8 +1353,9 @@ namespace RhinoCyclesCore.Materials
 			pbr.SubsurfaceScatteringColor = baseColour;
 			pbr.Emission = FromLinear(EmissionParts(look.Emission).Colour, gamma);
 
-			if (tg != RenderTexture.TextureGeneration.Disallow && !string.IsNullOrEmpty(look.BaseColorImage) && System.IO.File.Exists(look.BaseColorImage))
-				pbr.SetTexture(new Rhino.DocObjects.Texture { FileName = look.BaseColorImage }, Rhino.DocObjects.TextureType.PBR_BaseColor);
+			var image = tg == RenderTexture.TextureGeneration.Disallow ? null : FoundFile(look.BaseColorImage, DocumentAssoc);
+			if (image != null)
+				pbr.SetTexture(new Rhino.DocObjects.Texture { FileName = image }, Rhino.DocObjects.TextureType.PBR_BaseColor);
 
 			// Rendered mode reflects with the legacy fields.
 			pbr.SynchronizeLegacyMaterial();
@@ -859,7 +1410,7 @@ namespace RhinoCyclesCore.Materials
 		public void BakeParameters(Converters.BitmapConverter bitmapConverter, uint docsrn)
 		{
 			if (Fields.TryGetValue(GraphXmlField, out string xml))
-				_graphXml = xml ?? string.Empty;
+				_graphXml = WithFoundFiles(xml ?? string.Empty, DocumentAssoc ?? Rhino.RhinoDoc.FromRuntimeSerialNumber(docsrn));
 			_name = Name ?? string.Empty;
 		}
 
