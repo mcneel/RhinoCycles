@@ -733,10 +733,7 @@ namespace RhinoCyclesCore.Materials
 				node.Add(new XAttribute("emission_strength", Format(strength)));
 			}
 
-			// Anisotropy follows the UV map's tangent, as in Raytraced.
-			nodes.Add(new XElement("tangent", new XAttribute("name", "uv_tangent"), new XAttribute("direction_type", "uv_map"), new XAttribute("attribute", "uvmap1")));
 			nodes.Add(node);
-			links.Add(("uv_tangent tangent", "principled_bsdf tangent"));
 			var surface = "principled_bsdf BSDF";
 
 			var baseTexture = textures.Colour("base_color", StdCS.PbrBaseColor, StdCS.Diffuse, pbr.BaseColor, out var baseAlpha);
@@ -767,6 +764,13 @@ namespace RhinoCyclesCore.Materials
 				var output = textures.Value(key, slot, value);
 				if (output != null)
 					links.Add((output, "principled_bsdf " + input));
+			}
+
+			// Anisotropy follows the UV map's tangent, as in Raytraced.
+			if (Clamp(pbr.Anisotropic) > 0.0 || links.Any(l => l.To == "principled_bsdf anisotropic"))
+			{
+				nodes.Add(new XElement("tangent", new XAttribute("name", "uv_tangent"), new XAttribute("direction_type", "uv_map"), new XAttribute("attribute", "uvmap1")));
+				links.Add(("uv_tangent tangent", "principled_bsdf tangent"));
 			}
 
 			var roughnessTexture = textures.Value("roughness", StdCS.PbrRoughness, Clamp(pbr.Roughness));
@@ -1086,10 +1090,56 @@ namespace RhinoCyclesCore.Materials
 				_used.Add(texture.Id);
 
 				// Raytraced mixes by the alpha, which is 0 outside a clipped image even when ignored.
-				var alpha = useAlpha || clipped ? name + " alpha" : null;
+				var alpha = (useAlpha && MayHaveAlpha(found)) || clipped ? name + " alpha" : null;
 				if (fields.TryGetValue("has-transparent-color", out bool masked) && masked)
 					alpha = Mask(key, texture, name + " color", name + " alpha");
 				return new Sample { Colour = Adjusted(key, texture, name + " color"), Alpha = alpha, RhinoCoordinates = rhinoCoordinates };
+			}
+
+			/* False only for files known to have no alpha: JPEG, Radiance HDR, and PNG without an alpha channel or tRNS. */
+			private static bool MayHaveAlpha(string file)
+			{
+				try
+				{
+					using (var stream = System.IO.File.OpenRead(file))
+					using (var reader = new System.IO.BinaryReader(stream))
+					{
+						var head = reader.ReadBytes(8);
+						if (head.Length >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF)
+							return false;
+						if (head.Length >= 3 && head[0] == '#' && head[1] == '?' && head[2] == 'R')
+							return false;
+						if (head.Length < 8 || head[0] != 0x89 || head[1] != 'P' || head[2] != 'N' || head[3] != 'G')
+							return true;
+
+						while (stream.Position + 8 <= stream.Length)
+						{
+							var size = reader.ReadBytes(4);
+							var length = ((long)size[0] << 24) | ((long)size[1] << 16) | ((long)size[2] << 8) | size[3];
+							var type = System.Text.Encoding.ASCII.GetString(reader.ReadBytes(4));
+							if (type == "IHDR")
+							{
+								// Colour types 4 and 6 have an alpha channel.
+								var header = reader.ReadBytes(13);
+								if (header.Length < 13 || header[9] == 4 || header[9] == 6)
+									return true;
+								stream.Position += length - 13 + 4;
+							}
+							else if (type == "tRNS")
+								return true;
+							else if (type == "IDAT" || type == "IEND")
+								return false;
+							else
+								stream.Position += length + 4;
+						}
+						return true;
+					}
+				}
+				catch (Exception)
+				{
+					// Missing or unreadable: keep the alpha.
+					return true;
+				}
 			}
 
 			/* Where the texture is sampled: Rhino's coordinates, or a UV map for a later mapping channel. */
