@@ -1403,13 +1403,39 @@ namespace RhinoCyclesCore.Materials
 			pbr.SubsurfaceScatteringColor = baseColour;
 			pbr.Emission = FromLinear(EmissionParts(look.Emission).Colour, gamma);
 
-			var image = tg == RenderTexture.TextureGeneration.Disallow ? null : FoundFile(look.BaseColorImage, DocumentAssoc);
-			if (image != null)
-				pbr.SetTexture(new Rhino.DocObjects.Texture { FileName = image }, Rhino.DocObjects.TextureType.PBR_BaseColor);
+			pbr.UseBaseColorTextureAlphaForObjectAlphaTransparencyTexture = look.BaseColorAlpha;
+			if (tg != RenderTexture.TextureGeneration.Disallow)
+			{
+				foreach (var pair in look.Images)
+				{
+					var file = FoundFile(pair.Value.File, DocumentAssoc);
+					if (file != null && pair.Value.Amount != 0.0)
+						pbr.SetTexture(DisplayTexture(pair.Value, file), pair.Key);
+				}
+			}
 
 			// Rendered mode reflects with the legacy fields.
 			pbr.SynchronizeLegacyMaterial();
 			simulatedMaterial.Name = Name;
+		}
+
+		/* A display texture for an image of the look, as a Physically Based material sets one up. */
+		private Rhino.DocObjects.Texture DisplayTexture(CyclesGraphLook.Image image, string file)
+		{
+			using (var simulated = new SimulatedTexture(DocumentAssoc))
+			{
+				simulated.Filename = file;
+				simulated.SetMappingChannelAndProjectionMode(image.Projection, image.Channel, SimulatedTexture.EnvironmentMappingModes.Automatic);
+				simulated.Repeating = !image.Clamped;
+				simulated.Filtered = image.Filtered;
+
+				// The first change copies the texture out of the simulated one.
+				var texture = simulated.Texture();
+				texture.UvwTransform = image.Uvw;
+				texture.GetAlphaBlendValues(out _, out var a0, out var a1, out var a2, out var a3);
+				texture.SetAlphaBlendValues(image.Amount, a0, a1, a2, a3);
+				return texture;
+			}
 		}
 
 		private CyclesGraphLook Look()

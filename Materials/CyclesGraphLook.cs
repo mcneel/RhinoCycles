@@ -15,10 +15,14 @@ limitations under the License.
 **/
 
 using ccl;
+using Rhino.Render;
+using RhinoCyclesCore.Core;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using TextureType = Rhino.DocObjects.TextureType;
+using Transform = Rhino.Geometry.Transform;
 
 namespace RhinoCyclesCore.Materials
 {
@@ -41,10 +45,30 @@ namespace RhinoCyclesCore.Materials
 		public double Subsurface;
 		public float[] Emission = { 0f, 0f, 0f };
 
-		/// <summary>
-		/// The image feeding the base colour, if there is one.
-		/// </summary>
-		public string BaseColorImage;
+		/* The images the display material shows over the values above, by slot. */
+		public Dictionary<TextureType, Image> Images = new Dictionary<TextureType, Image>();
+		public bool BaseColorAlpha;
+
+		internal sealed class Image
+		{
+			public string Node;
+			public string File;
+			// Negative inverts a bump.
+			public double Amount = 1.0;
+			public SimulatedTexture.ProjectionModes Projection = SimulatedTexture.ProjectionModes.MappingChannel;
+			public int Channel = 1;
+			public Transform Uvw = Transform.Identity;
+			public bool Clamped;
+			public bool Filtered = true;
+
+			public Image Clone() => (Image)MemberwiseClone();
+		}
+
+		/* Set when an image is found under an input. */
+		private sealed class Found
+		{
+			public bool Image;
+		}
 
 		private const int MaxDepth = 32;
 
@@ -56,7 +80,8 @@ namespace RhinoCyclesCore.Materials
 		{
 			public readonly CyclesGraphXml Graph;
 			public readonly Dictionary<string, CyclesGraphLook> Closures = new Dictionary<string, CyclesGraphLook>();
-			public readonly Dictionary<(string, string), (float[] Rgb, string Image)> Colours = new Dictionary<(string, string), (float[] Rgb, string Image)>();
+			public readonly Dictionary<(string, string), (float[] Rgb, bool Image)> Colours = new Dictionary<(string, string), (float[] Rgb, bool Image)>();
+			public readonly Dictionary<(string, string), Image> Images = new Dictionary<(string, string), Image>();
 			public readonly HashSet<string> Reading = new HashSet<string>();
 
 			public Walk(CyclesGraphXml graph)
@@ -93,16 +118,36 @@ namespace RhinoCyclesCore.Materials
 			var graph = walk.Graph;
 			var look = new CyclesGraphLook();
 
-			// Only a base colour may give the display material its image.
-			float[] Base(string socket) => Colour(walk, node, socket, depth, look);
 			float[] Col(string socket) => Colour(walk, node, socket, depth, null);
 			double Num(string socket) => Number(graph, node, socket);
+			bool Show(TextureType type, string socket)
+			{
+				var image = ImageOn(walk, node, socket, depth);
+				if (image != null)
+					look.Images[type] = image;
+				return image != null;
+			}
+			// Without a shown image, the estimate, with any image in it as white.
+			float[] Base(string socket) => Show(TextureType.PBR_BaseColor, socket) ? Col(socket) : Colour(walk, node, socket, depth, new Found());
 
 			switch (graph.NodeType(node))
 			{
 				case "principled_bsdf":
 				{
+					Show(TextureType.PBR_Metallic, "metallic");
+					Show(TextureType.PBR_Roughness, "roughness");
+					Show(TextureType.PBR_Specular, "specular_ior_level");
+					Show(TextureType.PBR_Anisotropic, "anisotropic");
+					Show(TextureType.PBR_Anisotropic_Rotation, "anisotropic_rotation");
+					Show(TextureType.PBR_Sheen, "sheen_weight");
+					Show(TextureType.PBR_Clearcoat, "coat_weight");
+					Show(TextureType.PBR_ClearcoatRoughness, "coat_roughness");
+					Show(TextureType.PBR_Emission, "emission_color");
+					Show(TextureType.PBR_Alpha, "alpha");
+					Show(TextureType.Bump, "normal");
+					Show(TextureType.PBR_ClearcoatBump, "coat_normal");
 					look.BaseColor = Base("base_color");
+					look.BaseColorAlpha = look.Images.TryGetValue(TextureType.PBR_BaseColor, out var baseImage) && ImageAlpha(graph, node, "alpha", depth, new HashSet<string>()) == baseImage.Node;
 					look.Metallic = Num("metallic");
 					look.Roughness = Num("roughness");
 					look.Ior = Num("ior");
@@ -153,6 +198,7 @@ namespace RhinoCyclesCore.Materials
 				case "background_shader":
 					look.BaseColor = new[] { 0f, 0f, 0f };
 					look.Emission = Scale(Col("color"), Num("strength"));
+					Show(TextureType.PBR_Emission, "color");
 					break;
 				case "mix_closure":
 				{
@@ -205,7 +251,7 @@ namespace RhinoCyclesCore.Materials
 		/// </summary>
 		private static CyclesGraphLook Darkened(CyclesGraphLook look, double weight)
 		{
-			var dark = Weighted(look, 1.0);
+			var dark = Weighted(look, weight > 0.0 ? 1.0 : 0.0);
 			dark.Alpha = weight * look.Alpha + (1.0 - weight);
 			dark.BaseColor = Scale(look.BaseColor, dark.Alpha > 0.0 ? weight * look.Alpha / dark.Alpha : 0.0);
 			dark.Emission = Scale(look.Emission, weight);
@@ -223,7 +269,7 @@ namespace RhinoCyclesCore.Materials
 			double L(double x, double y) => wa * x + wb * y;
 			float[] C(float[] x, float[] y) => new[] { (float)L(x[0], y[0]), (float)L(x[1], y[1]), (float)L(x[2], y[2]) };
 
-			return new CyclesGraphLook
+			var blend = new CyclesGraphLook
 			{
 				// A transparent side tints nothing.
 				BaseColor = a.Alpha <= 0.0 ? b.BaseColor : b.Alpha <= 0.0 ? a.BaseColor : C(a.BaseColor, b.BaseColor),
@@ -237,8 +283,28 @@ namespace RhinoCyclesCore.Materials
 				Sheen = L(a.Sheen, b.Sheen),
 				Subsurface = L(a.Subsurface, b.Subsurface),
 				Emission = C(a.Emission, b.Emission),
-				BaseColorImage = a.BaseColorImage ?? b.BaseColorImage,
 			};
+			if (wb > wa)
+				blend.MergeImages(b, a, wa);
+			else
+				blend.MergeImages(a, b, wb);
+			return blend;
+		}
+
+		/* The heavier side's images, then the other's where it has weight. */
+		private void MergeImages(CyclesGraphLook heavy, CyclesGraphLook light, double lightWeight)
+		{
+			Images = new Dictionary<TextureType, Image>(heavy.Images);
+			if (lightWeight > 0.0)
+			{
+				foreach (var pair in light.Images)
+				{
+					if (!Images.ContainsKey(pair.Key))
+						Images[pair.Key] = pair.Value;
+				}
+			}
+			BaseColorAlpha = heavy.Images.ContainsKey(TextureType.PBR_BaseColor) ? heavy.BaseColorAlpha
+				: Images.ContainsKey(TextureType.PBR_BaseColor) && light.BaseColorAlpha;
 		}
 
 		/// <summary>
@@ -259,15 +325,16 @@ namespace RhinoCyclesCore.Materials
 				Sheen = look.Sheen,
 				Subsurface = look.Subsurface,
 				Emission = Scale(look.Emission, weight),
-				BaseColorImage = look.BaseColorImage,
+				Images = weight > 0.0 ? new Dictionary<TextureType, Image>(look.Images) : new Dictionary<TextureType, Image>(),
+				BaseColorAlpha = weight > 0.0 && look.BaseColorAlpha,
 			};
 		}
 
 		/// <summary>
-		/// A colour input: its value, or an estimate of what the node linked into it gives. An
-		/// image is noted in look, if there is one, for the display material instead.
+		/// A colour input: its value, or an estimate of what the node linked into it gives. Under an
+		/// image it is the input's own value, unless outer collects the image instead.
 		/// </summary>
-		private static float[] Colour(Walk walk, string node, string socket, int depth, CyclesGraphLook look)
+		private static float[] Colour(Walk walk, string node, string socket, int depth, Found outer)
 		{
 			var graph = walk.Graph;
 			var source = graph.Source(node, socket);
@@ -281,17 +348,15 @@ namespace RhinoCyclesCore.Materials
 				if (!walk.Reading.Add(from))
 					return Numbers(graph.Value(node, socket), 3, 0.8f);
 
-				// Collects the image found under this input.
-				var found = new CyclesGraphLook();
-				known = (LinkedColour(walk, node, socket, from, depth, found), found.BaseColorImage);
+				var found = new Found();
+				known = (LinkedColour(walk, node, socket, from, depth, found), found.Image);
 				walk.Reading.Remove(from);
 				walk.Colours[(node, socket)] = known;
 			}
 
-			if (look != null)
-				look.BaseColorImage = look.BaseColorImage ?? known.Image;
-			// Only the base colour shows its image; elsewhere an image is unknown, as a procedural is.
-			else if (known.Image != null)
+			if (outer != null)
+				outer.Image |= known.Image;
+			else if (known.Image)
 				return Numbers(graph.Value(node, socket) ?? Default(graph, node, socket), 3, 0.8f);
 			return known.Rgb;
 		}
@@ -299,16 +364,16 @@ namespace RhinoCyclesCore.Materials
 		/// <summary>
 		/// An estimate of what the node linked into a colour input gives.
 		/// </summary>
-		private static float[] LinkedColour(Walk walk, string node, string socket, string from, int depth, CyclesGraphLook look)
+		private static float[] LinkedColour(Walk walk, string node, string socket, string from, int depth, Found found)
 		{
 			var graph = walk.Graph;
-			float[] Col(string s) => Colour(walk, from, s, depth + 1, look);
+			float[] Col(string s) => Colour(walk, from, s, depth + 1, found);
 
 			switch (graph.NodeType(from))
 			{
 				case "image_texture":
 				case "environment_texture":
-					look.BaseColorImage = look.BaseColorImage ?? graph.Value(from, "filename");
+					found.Image = true;
 					return new[] { 1f, 1f, 1f };
 				case "color":
 					return Numbers(graph.Value(from, "value"), 3, 0.8f);
@@ -338,6 +403,220 @@ namespace RhinoCyclesCore.Materials
 					// grey, as the default of a linked input can be black (Curves, Hue/Saturation).
 					return Numbers(graph.Value(node, socket), 3, 0.8f);
 			}
+		}
+
+		/// <summary>
+		/// The image linked into an input through nodes the display material can follow, with how
+		/// much of it shows over the input's value; null if none is.
+		/// </summary>
+		private static Image ImageOn(Walk walk, string node, string socket, int depth)
+		{
+			// Read once, as links can rejoin; callers scale their copy.
+			if (!walk.Images.TryGetValue((node, socket), out var image))
+			{
+				image = LinkedImage(walk, node, socket, depth);
+				walk.Images[(node, socket)] = image;
+			}
+			return image?.Clone();
+		}
+
+		private static Image LinkedImage(Walk walk, string node, string socket, int depth)
+		{
+			var graph = walk.Graph;
+			var source = graph.Source(node, socket);
+			if (!source.HasValue || depth > MaxDepth)
+				return null;
+
+			var from = source.Value.Node;
+			Image Under(string s) => ImageOn(walk, from, s, depth + 1);
+			switch (graph.NodeType(from))
+			{
+				case "image_texture":
+					return string.Equals(source.Value.Socket, "color", StringComparison.OrdinalIgnoreCase) ? ImageTexture(graph, from) : null;
+				case "gamma":
+				case "hsv":
+				case "invert":
+				case "brightness_contrast":
+				case "rhino_texture_adjustment_texture":
+					return Under("color");
+				case "rgb_curves":
+					return Under("value");
+				case "math":
+					return Under("value1") ?? Under("value2");
+				case "mix":
+					return Mixed(walk, from, "color1", "color2", depth);
+				case "mix_color":
+				case "mix_float":
+					return Mixed(walk, from, "a", "b", depth);
+				case "bump":
+				{
+					// Change Type's strength, reversed.
+					var image = Under("height");
+					if (image != null)
+					{
+						var amount = Number(graph, from, "strength") / (RcCore.It.AllSettings.BumpStrengthFactor * Shaders.RhinoFullNxt.DisplayBumpMatchFactor);
+						image.Amount *= Math.Min(1.0, amount) * (graph.Value(from, "invert") == "true" ? -1.0 : 1.0);
+					}
+					return image;
+				}
+				case "normal_map":
+				{
+					var image = Under("color");
+					if (image != null)
+						image.Amount *= Math.Min(1.0, Number(graph, from, "strength") / RcCore.It.AllSettings.NormalStrengthFactor);
+					return image;
+				}
+			}
+			return null;
+		}
+
+		/* The image on one side of a mix, by that side's weight; side a's whole if both have one. */
+		private static Image Mixed(Walk walk, string node, string a, string b, int depth)
+		{
+			var onA = ImageOn(walk, node, a, depth + 1);
+			var onB = ImageOn(walk, node, b, depth + 1);
+			if (onA != null && onB != null)
+				return onA;
+			var image = onA ?? onB;
+			if (image == null)
+				return null;
+
+			// Other blends than Mix keep a whole.
+			var graph = walk.Graph;
+			var fac = Fac(graph, node);
+			var blend = graph.Value(node, "blend_type") ?? graph.Value(node, "mix_type") ?? "mix";
+			image.Amount *= onB != null ? fac : blend == "mix" ? 1.0 - fac : 1.0;
+			return image;
+		}
+
+		/// <summary>
+		/// A mix's factor, with an image's alpha as 1, as the display applies it itself, and alpha
+		/// times a number, as Change Type writes the amount, as the number.
+		/// </summary>
+		private static double Fac(CyclesGraphXml graph, string node)
+		{
+			var source = graph.Source(node, "fac");
+			if (IsAlpha(graph, source))
+				return 1.0;
+			if (source.HasValue && graph.NodeType(source.Value.Node) == "math" && graph.Value(source.Value.Node, "math_type") == "multiply")
+			{
+				var multiply = source.Value.Node;
+				var first = graph.Source(multiply, "value1");
+				var second = graph.Source(multiply, "value2");
+				if (IsAlpha(graph, first) && !second.HasValue)
+					return Clamp(Number(graph, multiply, "value2"));
+				if (IsAlpha(graph, second) && !first.HasValue)
+					return Clamp(Number(graph, multiply, "value1"));
+			}
+			return Clamp(Number(graph, node, "fac"));
+		}
+
+		private static bool IsAlpha(CyclesGraphXml graph, (string Node, string Socket)? source)
+		{
+			return source.HasValue && graph.NodeType(source.Value.Node) == "image_texture" &&
+				string.Equals(source.Value.Socket, "alpha", StringComparison.OrdinalIgnoreCase);
+		}
+
+		/* The image node whose alpha is linked into an input, directly or through math; null if none. */
+		private static string ImageAlpha(CyclesGraphXml graph, string node, string socket, int depth, HashSet<string> seen)
+		{
+			var source = graph.Source(node, socket);
+			if (!source.HasValue || depth > MaxDepth)
+				return null;
+			if (IsAlpha(graph, source))
+				return source.Value.Node;
+			// Each math node once, as links can rejoin.
+			var from = source.Value.Node;
+			if (graph.NodeType(from) != "math" || !seen.Add(from))
+				return null;
+			return ImageAlpha(graph, from, "value1", depth + 1, seen) ?? ImageAlpha(graph, from, "value2", depth + 1, seen);
+		}
+
+		/* An Image Texture node's image, with the coordinates and Mapping node it is sampled through. */
+		private static Image ImageTexture(CyclesGraphXml graph, string node)
+		{
+			var file = graph.Value(node, "filename");
+			if (string.IsNullOrWhiteSpace(file))
+				return null;
+
+			var extension = graph.Value(node, "extension");
+			var image = new Image
+			{
+				Node = node,
+				File = file,
+				Clamped = extension == "black" || extension == "clamp",
+				Filtered = graph.Value(node, "interpolation") != "closest",
+			};
+
+			var vector = graph.Source(node, "vector");
+			if (vector.HasValue && graph.NodeType(vector.Value.Node) == "mapping")
+			{
+				image.Uvw = MappingTransform(graph, vector.Value.Node);
+				vector = graph.Source(vector.Value.Node, "vector");
+			}
+			if (!vector.HasValue)
+				return image;
+
+			var output = vector.Value.Socket.ToLowerInvariant();
+			switch (graph.NodeType(vector.Value.Node))
+			{
+				case "rhino_texture_coordinate":
+				case "texture_coordinate":
+					if (output == "object")
+						image.Projection = SimulatedTexture.ProjectionModes.Wcs;
+					else if (output == "wcsbox")
+						image.Projection = SimulatedTexture.ProjectionModes.WcsBox;
+					break;
+				case "uvmap":
+					var attribute = graph.Value(vector.Value.Node, "attribute") ?? string.Empty;
+					if (attribute.StartsWith("uvmap", StringComparison.OrdinalIgnoreCase) && int.TryParse(attribute.Substring(5), out var channel) && channel > 1)
+						image.Channel = channel;
+					break;
+			}
+			return image;
+		}
+
+		/* Rhino's texture transform for a Mapping node; the reverse of Change Type's. Cycles' R is Rz Ry Rx. */
+		private static Transform MappingTransform(CyclesGraphXml graph, string node)
+		{
+			var location = Numbers(graph.Value(node, "location"), 3, 0f);
+			var angles = Numbers(graph.Value(node, "rotation"), 3, 0f);
+			var scale = Numbers(graph.Value(node, "scale"), 3, 1f);
+			double cx = Math.Cos(angles[0]), sx = Math.Sin(angles[0]);
+			double cy = Math.Cos(angles[1]), sy = Math.Sin(angles[1]);
+			double cz = Math.Cos(angles[2]), sz = Math.Sin(angles[2]);
+			var r = new[,]
+			{
+				{ cy * cz, sy * sx * cz - cx * sz, sy * cx * cz + sx * sz },
+				{ cy * sz, sy * sx * sz + cx * cz, sy * cx * sz - sx * cz },
+				{ -sy, cy * sx, cy * cx },
+			};
+
+			var m = Transform.Identity;
+			switch (graph.Value(node, "mapping_type") ?? "point")
+			{
+				case "texture":
+					// R^T (p - location) / scale.
+					for (var i = 0; i < 3; i++)
+					{
+						for (var j = 0; j < 3; j++)
+							m[i, j] = Math.Abs(scale[i]) > 1e-12 ? r[j, i] / scale[i] : 0.0;
+						m[i, 3] = -(m[i, 0] * location[0] + m[i, 1] * location[1] + m[i, 2] * location[2]);
+					}
+					break;
+				case "point":
+				case "vector":
+					// R (scale p), plus the location for a point.
+					var point = graph.Value(node, "mapping_type") != "vector";
+					for (var i = 0; i < 3; i++)
+					{
+						for (var j = 0; j < 3; j++)
+							m[i, j] = r[i, j] * scale[j];
+						m[i, 3] = point ? location[i] : 0.0;
+					}
+					break;
+			}
+			return m;
 		}
 
 		/// <summary>
