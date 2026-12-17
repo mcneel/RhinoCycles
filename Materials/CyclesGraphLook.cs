@@ -129,6 +129,15 @@ namespace RhinoCyclesCore.Materials
 			}
 			// Without a shown image, the estimate, with any image in it as white.
 			float[] Base(string socket) => Show(TextureType.PBR_BaseColor, socket) ? Col(socket) : Colour(walk, node, socket, depth, new Found());
+			// The display scales an emission image by its amount, as Rhino's emission multiplier does.
+			void Emit(TextureType type, string socket, string strength)
+			{
+				// A strength from anything but a Value node isn't known here; the image then shows whole.
+				var source = graph.Source(node, strength);
+				var known = !source.HasValue || graph.NodeType(source.Value.Node) == "value";
+				if (Show(type, socket) && known)
+					look.Images[type].Amount *= Num(strength);
+			}
 
 			switch (graph.NodeType(node))
 			{
@@ -142,7 +151,7 @@ namespace RhinoCyclesCore.Materials
 					Show(TextureType.PBR_Sheen, "sheen_weight");
 					Show(TextureType.PBR_Clearcoat, "coat_weight");
 					Show(TextureType.PBR_ClearcoatRoughness, "coat_roughness");
-					Show(TextureType.PBR_Emission, "emission_color");
+					Emit(TextureType.PBR_Emission, "emission_color", "emission_strength");
 					Show(TextureType.PBR_Alpha, "alpha");
 					Show(TextureType.Bump, "normal");
 					Show(TextureType.PBR_ClearcoatBump, "coat_normal");
@@ -198,7 +207,7 @@ namespace RhinoCyclesCore.Materials
 				case "background_shader":
 					look.BaseColor = new[] { 0f, 0f, 0f };
 					look.Emission = Scale(Col("color"), Num("strength"));
-					Show(TextureType.PBR_Emission, "color");
+					Emit(TextureType.PBR_Emission, "color", "strength");
 					break;
 				case "mix_closure":
 				{
@@ -212,6 +221,8 @@ namespace RhinoCyclesCore.Materials
 						return Darkened(second, fac);
 					if (second == null)
 						return Darkened(first, 1.0 - fac);
+					if (first.Alpha <= 0.0 && second.Alpha > 0.0)
+						return CutOut(walk, node, second, depth);
 					return Blend(first, second, 1.0 - fac, fac);
 				}
 				case "add_closure":
@@ -221,7 +232,7 @@ namespace RhinoCyclesCore.Materials
 					// An unlinked closure adds nothing.
 					if (first == null || second == null)
 						return first ?? second ?? Black();
-					var sum = Blend(first, second, 0.5, 0.5);
+					var sum = Blend(first, second, 0.5, 0.5, true);
 					// Closures add up, and so do their colours.
 					if (first.Alpha > 0.0 && second.Alpha > 0.0)
 						sum.BaseColor = new[] { Math.Min(1f, first.BaseColor[0] + second.BaseColor[0]), Math.Min(1f, first.BaseColor[1] + second.BaseColor[1]), Math.Min(1f, first.BaseColor[2] + second.BaseColor[2]) };
@@ -241,6 +252,23 @@ namespace RhinoCyclesCore.Materials
 			return source.HasValue ? Closure(walk, source.Value.Node, depth + 1) : null;
 		}
 
+		/* Fac showing the surface over a transparent Closure1, with an alpha image in it as the cut-out. */
+		private static CyclesGraphLook CutOut(Walk walk, string node, CyclesGraphLook surface, int depth)
+		{
+			var graph = walk.Graph;
+			var image = ImageOn(walk, node, "fac", depth);
+			var alpha = ImageAlpha(graph, node, "fac", depth, new HashSet<string>());
+			var baseAlpha = alpha != null && surface.Images.TryGetValue(TextureType.PBR_BaseColor, out var baseImage) && alpha == baseImage.Node;
+			// A factor linked to an image the display cuts out with, without a value of its own, is that image alone.
+			var fac = (image != null || baseAlpha) && graph.Value(node, "fac") == null ? 1.0 : Clamp(Number(graph, node, "fac"));
+			var look = Weighted(surface, fac);
+			if (fac > 0.0 && image != null && !look.Images.ContainsKey(TextureType.PBR_Alpha))
+				look.Images[TextureType.PBR_Alpha] = image;
+			if (fac > 0.0 && baseAlpha)
+				look.BaseColorAlpha = true;
+			return look;
+		}
+
 		private static CyclesGraphLook Black()
 		{
 			return new CyclesGraphLook { BaseColor = new[] { 0f, 0f, 0f } };
@@ -255,10 +283,23 @@ namespace RhinoCyclesCore.Materials
 			dark.Alpha = weight * look.Alpha + (1.0 - weight);
 			dark.BaseColor = Scale(look.BaseColor, dark.Alpha > 0.0 ? weight * look.Alpha / dark.Alpha : 0.0);
 			dark.Emission = Scale(look.Emission, weight);
+			if (dark.Images.TryGetValue(TextureType.PBR_Emission, out var emission))
+				dark.Images[TextureType.PBR_Emission] = Weighed(emission, weight);
 			return dark;
 		}
 
-		private static CyclesGraphLook Blend(CyclesGraphLook a, CyclesGraphLook b, double wa, double wb)
+		/* An image at a share of its amount, as emission from one side of a mix with something opaque. */
+		private static Image Weighed(Image image, double weight)
+		{
+			var weighed = image.Clone();
+			weighed.Amount *= weight;
+			return weighed;
+		}
+
+		/// <summary>
+		/// Two looks mixed at their weights, or added, which keeps their emission whole.
+		/// </summary>
+		private static CyclesGraphLook Blend(CyclesGraphLook a, CyclesGraphLook b, double wa, double wb, bool adding = false)
 		{
 			// A transparent side, such as an alpha cut-out, only takes alpha away.
 			if (a.Alpha <= 0.0 && b.Alpha > 0.0)
@@ -288,6 +329,18 @@ namespace RhinoCyclesCore.Materials
 				blend.MergeImages(b, a, wa);
 			else
 				blend.MergeImages(a, b, wb);
+			// Emission adds up, so in a mix its image shows at its side's weight, as its colour does,
+			// and an image on both sides at both.
+			if (!adding && blend.Images.TryGetValue(TextureType.PBR_Emission, out var emission))
+			{
+				var (heavy, light, wh, wl) = wb > wa ? (b, a, wb, wa) : (a, b, wa, wb);
+				var onHeavy = heavy.Images.TryGetValue(TextureType.PBR_Emission, out var h) ? h : null;
+				var onLight = light.Images.TryGetValue(TextureType.PBR_Emission, out var l) ? l : null;
+				var weighed = emission.Clone();
+				weighed.Amount = onHeavy == null ? wl * onLight.Amount
+					: wh * onHeavy.Amount + (onLight != null && onLight.Node == onHeavy.Node ? wl * onLight.Amount : 0.0);
+				blend.Images[TextureType.PBR_Emission] = weighed;
+			}
 			return blend;
 		}
 
@@ -391,12 +444,22 @@ namespace RhinoCyclesCore.Materials
 					var gamma = Number(graph, from, "gamma");
 					return Col("color").Select(c => c > 0f ? (float)Math.Pow(c, gamma) : c).ToArray();
 				}
-				case "hsv":
 				case "invert":
+				case "rhino_texture_adjustment_texture":
+				{
+					var under = new Found();
+					var colour = Colour(walk, from, "color", depth + 1, under);
+					found.Image |= under.Image;
+					// An image counts as white, so only a flat colour inverts.
+					if (under.Image)
+						return colour;
+					var fac = graph.NodeType(from) == "invert" ? Clamp(Number(graph, from, "fac")) : IsTrue(graph.Value(from, "invert")) ? 1.0 : 0.0;
+					return colour.Select(c => (float)(c + fac * (1.0 - 2.0 * c))).ToArray();
+				}
+				case "hsv":
 				case "brightness_contrast":
 				case "rgb_curves":
 				case "normal_map":
-				case "rhino_texture_adjustment_texture":
 					return Col(graph.NodeType(from) == "rgb_curves" ? "value" : "color");
 				default:
 					// Procedural textures and the like: the input's own value is the best guess, else
@@ -435,14 +498,23 @@ namespace RhinoCyclesCore.Materials
 					return string.Equals(source.Value.Socket, "color", StringComparison.OrdinalIgnoreCase) ? ImageTexture(graph, from) : null;
 				case "gamma":
 				case "hsv":
-				case "invert":
 				case "brightness_contrast":
-				case "rhino_texture_adjustment_texture":
 					return Under("color");
 				case "rgb_curves":
 					return Under("value");
+				// The display can't show an image inverted, so it shows none.
+				case "invert":
+					return Clamp(Number(graph, from, "fac")) > 0.0 ? null : Under("color");
+				case "rhino_texture_adjustment_texture":
+					return IsTrue(graph.Value(from, "invert")) ? null : Under("color");
 				case "math":
-					return Under("value1") ?? Under("value2");
+				{
+					var first = Under("value1");
+					if (first != null)
+						return first;
+					var operation = graph.Value(from, "math_type") ?? "add";
+					return operation == "subtract" || operation == "divide" ? null : Under("value2");
+				}
 				case "mix":
 					return Mixed(walk, from, "color1", "color2", depth);
 				case "mix_color":
@@ -454,8 +526,8 @@ namespace RhinoCyclesCore.Materials
 					var image = Under("height");
 					if (image != null)
 					{
-						var amount = Number(graph, from, "strength") / (RcCore.It.AllSettings.BumpStrengthFactor * Shaders.RhinoFullNxt.DisplayBumpMatchFactor);
-						image.Amount *= Math.Min(1.0, amount) * (graph.Value(from, "invert") == "true" ? -1.0 : 1.0);
+						var amount = Unscaled(Number(graph, from, "strength"), RcCore.It.AllSettings.BumpStrengthFactor * Shaders.RhinoFullNxt.DisplayBumpMatchFactor);
+						image.Amount *= amount * (IsTrue(graph.Value(from, "invert")) ? -1.0 : 1.0);
 					}
 					return image;
 				}
@@ -463,11 +535,31 @@ namespace RhinoCyclesCore.Materials
 				{
 					var image = Under("color");
 					if (image != null)
-						image.Amount *= Math.Min(1.0, Number(graph, from, "strength") / RcCore.It.AllSettings.NormalStrengthFactor);
+						image.Amount *= Unscaled(Number(graph, from, "strength"), RcCore.It.AllSettings.NormalStrengthFactor);
 					return image;
 				}
 			}
 			return null;
+		}
+
+		/* An amount up to 1 from a strength Change Type scaled by a setting, which may be 0. */
+		private static double Unscaled(double strength, double factor)
+		{
+			return factor > 0.0 ? Math.Min(1.0, strength / factor) : strength > 0.0 ? 1.0 : 0.0;
+		}
+
+		/* A boolean as Cycles reads it: "true" in any case, or a whole number other than 0. */
+		private static bool IsTrue(string value)
+		{
+			if (value == null)
+				return false;
+			var text = value.Trim();
+			if (string.Equals(text, "true", StringComparison.OrdinalIgnoreCase))
+				return true;
+			var end = text.Length > 0 && (text[0] == '+' || text[0] == '-') ? 1 : 0;
+			while (end < text.Length && char.IsDigit(text[end]))
+				end++;
+			return long.TryParse(text.Substring(0, end), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) && number != 0;
 		}
 
 		/* The image on one side of a mix, by that side's weight; side a's whole if both have one. */
@@ -475,16 +567,20 @@ namespace RhinoCyclesCore.Materials
 		{
 			var onA = ImageOn(walk, node, a, depth + 1);
 			var onB = ImageOn(walk, node, b, depth + 1);
-			if (onA != null && onB != null)
-				return onA;
 			var image = onA ?? onB;
 			if (image == null)
 				return null;
 
-			// Other blends than Mix keep a whole.
+			// A difference, or b taken away or divided by, inverts the image, which the display can't show.
 			var graph = walk.Graph;
-			var fac = Fac(graph, node);
 			var blend = graph.Value(node, "blend_type") ?? graph.Value(node, "mix_type") ?? "mix";
+			if (blend == "difference" || (onA == null && (blend == "subtract" || blend == "divide")))
+				return null;
+			if (onA != null && onB != null)
+				return onA;
+
+			// Other blends than Mix keep a whole.
+			var fac = Fac(graph, node);
 			image.Amount *= onB != null ? fac : blend == "mix" ? 1.0 - fac : 1.0;
 			return image;
 		}
@@ -529,14 +625,23 @@ namespace RhinoCyclesCore.Materials
 			var from = source.Value.Node;
 			if (graph.NodeType(from) != "math" || !seen.Add(from))
 				return null;
-			return ImageAlpha(graph, from, "value1", depth + 1, seen) ?? ImageAlpha(graph, from, "value2", depth + 1, seen);
+			var first = ImageAlpha(graph, from, "value1", depth + 1, seen);
+			if (first != null)
+				return first;
+			// An alpha taken away or divided by is inverted.
+			var operation = graph.Value(from, "math_type") ?? "add";
+			return operation == "subtract" || operation == "divide" ? null : ImageAlpha(graph, from, "value2", depth + 1, seen);
 		}
 
-		/* An Image Texture node's image, with the coordinates and Mapping node it is sampled through. */
+		/// <summary>
+		/// An Image Texture node's image, with the coordinates and Mapping nodes it is sampled
+		/// through; null if the display can't place it like that.
+		/// </summary>
 		private static Image ImageTexture(CyclesGraphXml graph, string node)
 		{
 			var file = graph.Value(node, "filename");
-			if (string.IsNullOrWhiteSpace(file))
+			var projection = graph.Value(node, "projection");
+			if (string.IsNullOrWhiteSpace(file) || (projection != null && projection != "flat"))
 				return null;
 
 			var extension = graph.Value(node, "extension");
@@ -548,11 +653,16 @@ namespace RhinoCyclesCore.Materials
 				Filtered = graph.Value(node, "interpolation") != "closest",
 			};
 
+			// The image's own Mapping node first, then any it reads from.
 			var vector = graph.Source(node, "vector");
-			if (vector.HasValue && graph.NodeType(vector.Value.Node) == "mapping")
+			for (var i = 0; vector.HasValue && graph.NodeType(vector.Value.Node) == "mapping"; i++)
 			{
-				image.Uvw = MappingTransform(graph, vector.Value.Node);
-				vector = graph.Source(vector.Value.Node, "vector");
+				var mapping = vector.Value.Node;
+				// A Normal mapping normalizes, and Cycles reads an unlinked Mapping vector as 0.
+				vector = graph.Source(mapping, "vector");
+				if (i >= MaxDepth || graph.Value(mapping, "mapping_type") == "normal" || !vector.HasValue)
+					return null;
+				image.Uvw = image.Uvw * MappingTransform(graph, mapping);
 			}
 			if (!vector.HasValue)
 				return image;
@@ -566,12 +676,16 @@ namespace RhinoCyclesCore.Materials
 						image.Projection = SimulatedTexture.ProjectionModes.Wcs;
 					else if (output == "wcsbox")
 						image.Projection = SimulatedTexture.ProjectionModes.WcsBox;
+					else if (output != "uv")
+						return null;
 					break;
 				case "uvmap":
 					var attribute = graph.Value(vector.Value.Node, "attribute") ?? string.Empty;
 					if (attribute.StartsWith("uvmap", StringComparison.OrdinalIgnoreCase) && int.TryParse(attribute.Substring(5), out var channel) && channel > 1)
 						image.Channel = channel;
 					break;
+				default:
+					return null;
 			}
 			return image;
 		}
