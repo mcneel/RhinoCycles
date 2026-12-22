@@ -140,6 +140,11 @@ namespace CyclesComponents
 					SetInput(component, type, socketName, attribute.Value, result);
 				}
 
+				// A required file left out would keep the node out of the material; empty, it renders as before.
+				var file = nodeType.Inputs.FirstOrDefault(s => NodeCatalog.NeedsFile(nodeType, s));
+				if (file != null && element.Attribute(file.Name) == null)
+					SetInput(component, type, file.Name, "", result);
+
 				var wired = new List<(IParameter Target, AbstractParameter Editor)>();
 				if (hasRamp && element.Attribute(NodeCatalog.RampSocket) != null)
 				{

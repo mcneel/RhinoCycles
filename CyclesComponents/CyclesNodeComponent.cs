@@ -63,15 +63,22 @@ namespace CyclesComponents
 		{
 			NodeType = reader.String(nameof(NodeType));
 
-			// Enum choices follow the Cycles that is running, not the one the file was saved with.
+			// Enum choices and file inputs follow the running build, not the one the file was saved with.
 			var nodeType = ShaderNodeTypes.Find(NodeType);
 			if (nodeType is null)
 				return;
 
 			var sockets = NodeCatalog.VisibleInputs(nodeType).ToList();
 			for (var i = 0; i < Parameters.InputCount; i++)
-				if (Parameters.Input(i) is TextParameter parameter && FindSocket(sockets, parameter) is ShaderNodeSocketInfo socket && socket.Type == "enum")
+			{
+				if (!(Parameters.Input(i) is TextParameter parameter) || !(FindSocket(sockets, parameter) is ShaderNodeSocketInfo socket))
+					continue;
+
+				if (socket.Type == "enum")
 					SetEnumPresets(parameter, socket);
+				else
+					SetFileInput(parameter, nodeType, socket);
+			}
 
 			// Inputs saved before CyclesInputParameter existed are generic; read them again as one, wires and values included.
 			var saved = reader.FindReader(nameof(Parameters))?.FindReader("in");
@@ -145,7 +152,7 @@ namespace CyclesComponents
 					case "int":
 					case "uint": inputs.AddInteger(name, code, info, Access.Item, Requirement.MayBeMissing); break;
 					case "float": inputs.AddNumber(name, code, info, Access.Item, Requirement.MayBeMissing); break;
-					case "string": inputs.AddText(name, code, info, Access.Item, Requirement.MayBeMissing); break;
+					case "string": SetFileInput(inputs.AddText(name, code, info, Access.Item, Requirement.MayBeMissing), nodeType, socket); break;
 					case "enum": AddEnum(inputs, name, code, info, socket); break;
 					default: inputs.Add(new CyclesInputParameter(name, code, info, socket.Type), Requirement.MayBeMissing); break;
 				}
@@ -162,6 +169,21 @@ namespace CyclesComponents
 			SetEnumPresets(parameter, socket);
 			if (socket.EnumValues.Any(e => e.Key == socket.Default))
 				parameter.Set(socket.Default);
+		}
+
+		/// <summary>
+		/// A text input that takes a file's path opens a file dialog. A file the node cannot do without
+		/// is required, so while it is missing Grasshopper offers to pick one.
+		/// </summary>
+		private static void SetFileInput(TextParameter parameter, ShaderNodeTypeInfo nodeType, ShaderNodeSocketInfo socket)
+		{
+			var filters = NodeCatalog.FileFilters(nodeType, socket);
+			if (filters is null)
+				return;
+			parameter.Flavour = TextFlavour.OpenFile;
+			parameter.FileExtensions = filters;
+			parameter.Requirement = NodeCatalog.NeedsFile(nodeType, socket) ? Requirement.MustExist : Requirement.MayBeMissing;
+			parameter.ModifyNameAndInfo(info: Describe(socket) + " Set One Value in the input panel browses for the file.");
 		}
 
 		/// <summary>

@@ -116,6 +116,39 @@ namespace CyclesComponents
 			}
 		}
 
+		/* One extension each, as Grasshopper reads them; any file first, so the dialog opens showing every image. */
+		private static readonly string[] g_imageFiles =
+		{
+			"Any Files|.*", "PNG Files|.png", "JPEG Files (.jpg)|.jpg", "JPEG Files (.jpeg)|.jpeg", "TIFF Files (.tif)|.tif", "TIFF Files (.tiff)|.tiff",
+			"OpenEXR Files|.exr", "Radiance HDR Files|.hdr", "Bitmap Files|.bmp", "Targa Files|.tga",
+		};
+		private static readonly string[] g_iesFiles = { "IES Files|.ies", "Any Files|.*" };
+
+		/// <summary>
+		/// The file dialog filters for a socket that takes a file's path, or null for any other socket.
+		/// </summary>
+		internal static string[] FileFilters(ShaderNodeTypeInfo nodeType, ShaderNodeSocketInfo socket)
+		{
+			if (socket.Type != "string" || socket.Name != "filename")
+				return null;
+
+			switch (nodeType.Name)
+			{
+				case "image_texture":
+				case "environment_texture": return g_imageFiles;
+				case "ies_light": return g_iesFiles;
+				default: return null;
+			}
+		}
+
+		/// <summary>
+		/// Whether a file socket's node does nothing without the file. An IES light can take its data as text instead.
+		/// </summary>
+		internal static bool NeedsFile(ShaderNodeTypeInfo nodeType, ShaderNodeSocketInfo socket)
+		{
+			return FileFilters(nodeType, socket) != null && nodeType.Name != "ies_light";
+		}
+
 		private static bool IsSettable(string socketType)
 		{
 			return !socketType.StartsWith("array_", StringComparison.Ordinal) && socketType != "transform" && socketType != "node";
