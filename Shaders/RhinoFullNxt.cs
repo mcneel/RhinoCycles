@@ -558,16 +558,29 @@ namespace RhinoCyclesCore.Shaders
 			redIorFloor.ins.Value2.Value = 1.001f;
 
 			var glassRed = new GlassBsdfNode(m_shader, "gem_red_channel");
-			glassRed.ins.Color.Value = new float4(1.0f, 0.0f, 0.0f, 1.0f);
-
 			var glassGreen = new GlassBsdfNode(m_shader, "gem_green_channel");
-			glassGreen.ins.Color.Value = new float4(0.0f, 1.0f, 0.0f, 1.0f);
-
 			var glassBlue = new GlassBsdfNode(m_shader, "gem_blue_channel");
-			glassBlue.ins.Color.Value = new float4(0.0f, 0.0f, 1.0f, 1.0f);
+
+			// Glass tints at every surface; the square root gives the base colour after entry and exit.
+			var gemTint = new GammaNode(m_shader, "gem_tint");
+			gemTint.ins.Gamma.Value = 0.5f;
+			foreach (var (glass, channel) in new[]
+			{
+				(glassRed, new float4(1.0f, 0.0f, 0.0f, 1.0f)),
+				(glassGreen, new float4(0.0f, 1.0f, 0.0f, 1.0f)),
+				(glassBlue, new float4(0.0f, 0.0f, 1.0f, 1.0f)),
+			})
+			{
+				var tinted = new MixNode(m_shader, "gem_tinted_channel");
+				tinted.BlendType = MixNode.BlendTypes.Multiply;
+				tinted.ins.Fac.Value = 1.0f;
+				tinted.ins.Color2.Value = channel;
+				gemTint.outs.Color.Connect(tinted.ins.Color1);
+				tinted.outs.Color.Connect(glass.ins.Color);
+			}
 
 			var glassCore = new GlassBsdfNode(m_shader, "gem_core");
-			glassCore.ins.Color.Value = new float4(1.0f, 1.0f, 1.0f, 1.0f);
+			gemTint.outs.Color.Connect(glassCore.ins.Color);
 
 			var addRG = new AddClosureNode(m_shader, "gem_add_rg_channels");
 			var addRGB = new AddClosureNode(m_shader, "gem_add_rgb_channels");
@@ -578,7 +591,7 @@ namespace RhinoCyclesCore.Shaders
 			finalMix.ins.Fac.Value = 0.75f;
 
 			Utilities.PbrGraphForSlot(m_shader, part.PbrBase, part.PbrBaseTexture,
-				glassCore.ins.Color.ToList(),
+				gemTint.ins.Color.ToList(),
 				false, part.Gamma, false, false, decalProcessingInfo);
 
 			Utilities.PbrGraphForSlot(m_shader, part.PbrTransmissionRoughness, part.PbrTransmissionRoughnessTexture,
