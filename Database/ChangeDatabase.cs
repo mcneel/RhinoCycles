@@ -506,7 +506,7 @@ namespace RhinoCyclesCore.Database
 		private const uint ClippingPlaneMeshInstanceId = 2;
 
 		private readonly Tuple<Guid, int> _clippingPlaneGuid = new Tuple<Guid, int>(new Guid("6A7DB550-7E42-4129-A36D-A4C8AAB06F4B"), 0);
-		private readonly Dictionary<Guid, Plane> ClippingPlanes = new Dictionary<Guid, Plane>(16);
+		private readonly Dictionary<Guid, (Plane Plane, double? Depth)> ClippingPlanes = new Dictionary<Guid, (Plane Plane, double? Depth)>(16);
 		private bool HasClippingPlaneChanges = false;
 
 		/// <summary>
@@ -548,7 +548,7 @@ namespace RhinoCyclesCore.Database
 			{
 				if (cp.IsEnabled && (isDynamic || cp.ViewIds.Contains(ViewId)))
 				{
-					ClippingPlanes[cp.Id] = new Plane(cp.Plane);
+					ClippingPlanes[cp.Id] = (cp.Plane, cp.DepthEnabled ? cp.Depth : (double?)null);
 				}
 				else
 				{
@@ -572,9 +572,18 @@ namespace RhinoCyclesCore.Database
 				_clippingPlaneOrder.Clear();
 				foreach (var cp in ClippingPlanes)
 				{
-					var equation = new float4(cp.Value.GetPlaneEquation());
-					var cclcp = new CclClippingPlane(_renderEngine.Session, equation);
+					var eq = cp.Value.Plane.GetPlaneEquation();
+					_ = new CclClippingPlane(_renderEngine.Session, new float4(eq));
 					_clippingPlaneOrder.Add(cp.Key);
+
+					if (cp.Value.Depth is double depth)
+					{
+						// Depth is a second, flipped plane. Zero gets a tiny depth, like in the display.
+						var d = depth > 0.0 ? depth : RhinoMath.SqrtEpsilon;
+						_ = new CclClippingPlane(_renderEngine.Session, new float4(-eq[0], -eq[1], -eq[2], d - eq[3]));
+						// It takes a slot too, clipping the same objects.
+						_clippingPlaneOrder.Add(cp.Key);
+					}
 				}
 				if (!_clippingPlaneOrder.SequenceEqual(previousOrder))
 				{
