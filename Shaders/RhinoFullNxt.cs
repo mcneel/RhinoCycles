@@ -149,8 +149,15 @@ namespace RhinoCyclesCore.Shaders
 			}
 			else
 			{
+				var volume = m_original.ShadowCatcher ? null : AttenuationVolume(m_original.Front);
+				if (volume != null)
+				{
+					ClearSurfaceColour(m_original.Front);
+					ClearSurfaceColour(m_original.Back);
+				}
 				var lc = GetClosureSocket();
 				lc.Connect(m_shader.Output.ins.Surface);
+				volume?.Connect(m_shader.Output.ins.Volume);
 			}
 			m_shader.WriteDataToNodes();
 			if (RcCore.It.AllSettings.DumpMaterialShaderGraph)
@@ -574,16 +581,29 @@ namespace RhinoCyclesCore.Shaders
 			redIorFloor.ins.Value2.Value = 1.001f;
 
 			var glassRed = new GlassBsdfNode(m_shader, "gem_red_channel");
-			glassRed.ins.Color.Value = new float4(1.0f, 0.0f, 0.0f, 1.0f);
-
 			var glassGreen = new GlassBsdfNode(m_shader, "gem_green_channel");
-			glassGreen.ins.Color.Value = new float4(0.0f, 1.0f, 0.0f, 1.0f);
-
 			var glassBlue = new GlassBsdfNode(m_shader, "gem_blue_channel");
-			glassBlue.ins.Color.Value = new float4(0.0f, 0.0f, 1.0f, 1.0f);
+
+			// Glass tints at every surface; the square root gives the base colour after entry and exit.
+			var gemTint = new GammaNode(m_shader, "gem_tint");
+			gemTint.ins.Gamma.Value = 0.5f;
+			foreach (var (glass, channel) in new[]
+			{
+				(glassRed, new float4(1.0f, 0.0f, 0.0f, 1.0f)),
+				(glassGreen, new float4(0.0f, 1.0f, 0.0f, 1.0f)),
+				(glassBlue, new float4(0.0f, 0.0f, 1.0f, 1.0f)),
+			})
+			{
+				var tinted = new MixNode(m_shader, "gem_tinted_channel");
+				tinted.BlendType = MixNode.BlendTypes.Multiply;
+				tinted.ins.Fac.Value = 1.0f;
+				tinted.ins.Color2.Value = channel;
+				gemTint.outs.Color.Connect(tinted.ins.Color1);
+				tinted.outs.Color.Connect(glass.ins.Color);
+			}
 
 			var glassCore = new GlassBsdfNode(m_shader, "gem_core");
-			glassCore.ins.Color.Value = new float4(1.0f, 1.0f, 1.0f, 1.0f);
+			gemTint.outs.Color.Connect(glassCore.ins.Color);
 
 			var addRG = new AddClosureNode(m_shader, "gem_add_rg_channels");
 			var addRGB = new AddClosureNode(m_shader, "gem_add_rgb_channels");
@@ -594,7 +614,7 @@ namespace RhinoCyclesCore.Shaders
 			finalMix.ins.Fac.Value = 0.75f;
 
 			Utilities.PbrGraphForSlot(m_shader, part.PbrBase, part.PbrBaseTexture,
-				glassCore.ins.Color.ToList(),
+				gemTint.ins.Color.ToList(),
 				false, part.Gamma, false, false, decalProcessingInfo);
 
 			Utilities.PbrGraphForSlot(m_shader, part.PbrTransmissionRoughness, part.PbrTransmissionRoughnessTexture,
@@ -636,6 +656,79 @@ namespace RhinoCyclesCore.Shaders
 			addRGB.outs.Closure.Connect(finalMix.ins.Closure2);
 
 			return finalMix;
+		}
+
+		/// <summary>
+		/// Beer-Lambert absorption: light that travels
+		/// PbrAttenuationDistance through the material comes out as PbrAttenuationColor.
+		/// Null when the part has no attenuation. Needs closed objects: Cycles enters the volume
+		/// at front faces and leaves at back faces, so an open surface absorbs all light behind it.
+		/// </summary>
+		private ClosureSocket AttenuationVolume(ShaderBody part)
+		{
+			if (part == null)
+				return null;
+
+			if (part.BlendMaterial)
+			{
+				var one = AttenuationVolume(part.MaterialOne);
+				var two = AttenuationVolume(part.MaterialTwo);
+				if (one == null && two == null)
+					return null;
+
+				// Volumes have no UVs, so a blend mask texture can't vary this mix.
+				var mix = new MixClosureNode(m_shader, "blend material attenuation mix");
+				mix.ins.Fac.Value = part.BlendMixAmount;
+				one?.Connect(mix.ins.Closure1);
+				two?.Connect(mix.ins.Closure2);
+				return mix.outs.Closure;
+			}
+
+			// Written as !(> 0) so NaN counts as off.
+			if (!part.IsPbr || !(part.PbrAttenuationDistance > 0.0f))
+				return null;
+
+			// Opacity 1 without a texture is opaque, so no light gets inside.
+			if (part.PbrTransmission.Value >= 1.0f && !part.PbrTransmission.On)
+				return null;
+
+			// sigma_a = -ln(colour) / distance, per channel. The colour is sRGB like Base Color.
+			float distance = part.PbrAttenuationDistance;
+			float gamma = part.Gamma;
+			float Coefficient(float c)
+			{
+				c = float.IsNaN(c) ? 1.0f : Math.Min(Math.Max(c, 0.0f), 1.0f);
+				c = Math.Max((float)Math.Pow(c, gamma), 1e-4f);
+				return -(float)Math.Log(c) / distance;
+			}
+			var colour = part.PbrAttenuationColor;
+			var coefficients = new float4(Coefficient(colour.R), Coefficient(colour.G), Coefficient(colour.B), 0.0f);
+			if (coefficients.x <= 0.0f && coefficients.y <= 0.0f && coefficients.z <= 0.0f)
+				return null;
+
+			var volume = new VolumeCoefficientsNode(m_shader, "pbr_attenuation_volume");
+			volume.ins.ScatterCoefficients.Value = new float4(0.0f);
+			volume.ins.AbsorptionCoefficients.Value = coefficients;
+			return volume.outs.Volume;
+		}
+
+		/// <summary>
+		/// Leaves the tint of Glass and Gem to the volume. Decals and back sides without a volume keep it.
+		/// </summary>
+		private static void ClearSurfaceColour(ShaderBody part)
+		{
+			if (part == null)
+				return;
+
+			if (part.BlendMaterial)
+			{
+				ClearSurfaceColour(part.MaterialOne);
+				ClearSurfaceColour(part.MaterialTwo);
+			}
+			else if (part.PbrAttenuationIsBase)
+			{
+				part.PbrBase.Value = Rhino.Display.Color4f.White;
+			}
 		}
 
 		private ShaderNode GetShaderPart(ShaderBody part, DecalProcessingInfo decalProcessingInfo = null)

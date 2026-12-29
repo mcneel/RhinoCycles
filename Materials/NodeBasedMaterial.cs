@@ -879,25 +879,27 @@ namespace RhinoCyclesCore.Materials
 
 		/// <summary>
 		/// RhinoFullNxt's gem for the Product preset: glass split into red, green and blue at IORs
-		/// spread by the dispersion, with the base colour's glass for other rays than the camera's.
+		/// spread by the dispersion, with undivided glass mixed in for other rays than the camera's.
+		/// All of it is tinted by the square root of the base colour, as light passes two surfaces.
 		/// </summary>
 		private static string GemGraph(double[] baseColour, double roughness, double opacityIor)
 		{
 			var baseIor = Math.Max(opacityIor, 1.001);
 			var dispersion = 0.045 * Math.Max(1.0 - roughness, 0.0);
+			var tint = baseColour.Select(Math.Sqrt).ToArray();
 			XElement Glass(string name, string colour, double ior) => new XElement("glass_bsdf", new XAttribute("name", name),
 				new XAttribute("color", colour), new XAttribute("IOR", Format(ior)), new XAttribute("roughness", Format(roughness)));
 
 			var nodes = new List<XElement>
 			{
-				Glass("gem_red_channel", "1 0 0", Math.Max(baseIor - dispersion, 1.001)),
-				Glass("gem_green_channel", "0 1 0", baseIor),
-				Glass("gem_blue_channel", "0 0 1", baseIor + dispersion),
-				Glass("gem_core", Format(baseColour), baseIor),
+				Glass("gem_red_channel", Format(new[] { tint[0], 0.0, 0.0 }), Math.Max(baseIor - dispersion, 1.001)),
+				Glass("gem_green_channel", Format(new[] { 0.0, tint[1], 0.0 }), baseIor),
+				Glass("gem_blue_channel", Format(new[] { 0.0, 0.0, tint[2] }), baseIor + dispersion),
+				Glass("gem_core", Format(tint), baseIor),
 				new XElement("add_closure", new XAttribute("name", "gem_add_rg_channels")),
 				new XElement("add_closure", new XAttribute("name", "gem_add_rgb_channels")),
 				new XElement("light_path", new XAttribute("name", "gem_light_path")),
-				// Fac is linked; the Rendered mode look follows the base colour's glass.
+				// Fac is linked; the Rendered mode look follows the undivided glass.
 				new XElement("mix_closure", new XAttribute("name", "gem_camera_ray_mix"), new XAttribute("fac", "0")),
 				new XElement("mix_closure", new XAttribute("name", "gem_final_mix"), new XAttribute("fac", "0.75")),
 			};

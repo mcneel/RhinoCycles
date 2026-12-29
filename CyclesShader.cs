@@ -523,6 +523,10 @@ namespace RhinoCyclesCore
 			HandlePbrTexturedProperty(StdCS.PbrOpacity, (float)pbrmat.Opacity, rm, shb.PbrTransmission, shb.PbrTransmissionTexture);
 			HandlePbrTexturedProperty(StdCS.PbrOpacityIor, (float)pbrmat.OpacityIOR, rm, shb.PbrIor, shb.PbrIorTexture);
 			HandlePbrTexturedProperty(StdCS.PbrOpacityRoughness, (float)pbrmat.OpacityRoughness, rm, shb.PbrTransmissionRoughness, shb.PbrTransmissionRoughnessTexture);
+			shb.PbrAttenuationColor = pbrmat.AttenuationColor;
+			shb.PbrAttenuationDistance = (float)pbrmat.AttenuationDistance;
+			shb.PbrAttenuationIsBase = shb.PbrAttenuationDistance > 0.0f &&
+				(rm.TypeId.Equals(RenderMaterial.GlassMaterialGuid) || rm.TypeId.Equals(RenderMaterial.GemMaterialGuid));
 			HandlePbrTexturedProperty(StdCS.Bump, Color4f.Black, rm, shb.PbrBump, shb.PbrBumpTexture);
 			HandlePbrTexturedProperty(StdCS.PbrDisplacement, Color4f.Black, rm, shb.PbrDisplacement, shb.PbrDisplacementTexture);
 			HandlePbrTexturedProperty(StdCS.PbrAmbientOcclusion, 0.0f, rm, shb.PbrAmbientOcclusion, shb.PbrAmbientOcclusionTexture);
@@ -735,6 +739,13 @@ namespace RhinoCyclesCore
 
 		public TexturedFloat PbrTransmissionRoughness = new TexturedFloat(PbrCSN.OpacityRoughness, 0.0f, false, 0.0f);
 		public CyclesTextureImage PbrTransmissionRoughnessTexture = new CyclesTextureImage();
+
+		// Light becomes this colour after this distance (model units)
+		// through the material. 0 means no volume.
+		public Color4f PbrAttenuationColor = Color4f.White;
+		public float PbrAttenuationDistance = 0.0f;
+		// Glass and Gem have one colour. Where a volume applies it, the surface has to be clear.
+		public bool PbrAttenuationIsBase = false;
 
 		public TexturedFloat PbrAmbientOcclusion = new TexturedFloat(PbrCSN.AmbientOcclusion, 0.0f, false, 0.0f);
 		public CyclesTextureImage PbrAmbientOcclusionTexture = new CyclesTextureImage();
