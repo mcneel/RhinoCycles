@@ -319,7 +319,10 @@ namespace RhinoCyclesCore.Shaders
 				maximum303.outs.Value.Connect(maximum305.ins.Value1);
 				light_path235.outs.IsTransmissionRay.Connect(maximum305.ins.Value2);
 				factored_bg_color266.outs.Image.Connect(gradient_or_other280.ins.Color1);
-				gradient_colorramp279.outs.Color.Connect(gradient_or_other280.ins.Color2);
+				GammaNode gradient_gamma = new GammaNode(m_shader, "gradientgamma");
+				gradient_gamma.ins.Gamma.Value = m_original_background.Gamma;
+				gradient_colorramp279.outs.Color.Connect(gradient_gamma.ins.Color);
+				gradient_gamma.outs.Color.Connect(gradient_or_other280.ins.Color2);
 				maximum305.outs.Value.Connect(maximum306.ins.Value1);
 				light_path235.outs.IsSingularRay.Connect(maximum306.ins.Value2);
 				maximum306.outs.Value.Connect(bg_no_customs301.ins.Strength);
@@ -362,7 +365,7 @@ namespace RhinoCyclesCore.Shaders
 				refl_bg_or_custom_env288.outs.Color.Connect(mix292.ins.Color1);
 				light_with_bg_or_sky286.outs.Color.Connect(mix292.ins.Color2);
 				if_not_cam_nor_transm_nor_glossyrefl298.outs.Value.Connect(mix292.ins.Fac);
-				if(!m_original_background.BgTexture.IsLinear)
+				if(!(m_original_background.HasBgEnvTexture && m_original_background.BgTexture.IsLinear))
 				{
 					GammaNode gamma = new GammaNode(m_shader, "bggamma");
 					gamma.ins.Gamma.Value = m_original_background.Gamma;
@@ -371,7 +374,8 @@ namespace RhinoCyclesCore.Shaders
 				} else {
 					bg_color_or_texture259.outs.Color.Connect(separate_bg_color265.ins.Image);
 				}
-				if(!m_original_background.SkyTexture.IsLinear)
+				// Without a custom sky this carries the background, which already has gamma applied.
+				if(m_original_background.HasSky && !(m_original_background.HasSkyEnvTexture && m_original_background.SkyTexture.IsLinear))
 				{
 					GammaNode gamma = new GammaNode(m_shader, "skygamma");
 					gamma.ins.Gamma.Value = m_original_background.Gamma;
@@ -380,7 +384,7 @@ namespace RhinoCyclesCore.Shaders
 				} else {
 					sky_color_or_texture258.outs.Color.Connect(separate_sky_color275.ins.Image);
 				}
-				if(!m_original_background.ReflectionTexture.IsLinear)
+				if(!(m_original_background.HasReflEnvTexture && m_original_background.ReflectionTexture.IsLinear))
 				{
 					GammaNode gamma = new GammaNode(m_shader, "reflgamma");
 					gamma.ins.Gamma.Value = m_original_background.Gamma;

@@ -124,6 +124,7 @@ namespace RhinoCyclesCore
 			Name = "";
 			Filename = "";
 			UseAlpha = false;
+			IsLinear = false;
 			Amount = 0.0f;
 		}
 
