@@ -111,6 +111,11 @@ namespace RhinoCyclesCore.Database
 		private readonly ConcurrentDictionary<uint, ObjectDecalInfo> _objectDecals = new ();
 
 		/// <summary>
+		/// Mesh instances that are section fills of clipping planes.
+		/// </summary>
+		private readonly ConcurrentDictionary<uint, bool> _sectionFills = new ();
+
+		/// <summary>
 		/// Data needed to recreate an object's decal-inclusive shader hash and shader.
 		/// </summary>
 		private sealed class ObjectDecalInfo
@@ -168,6 +173,7 @@ namespace RhinoCyclesCore.Database
 			_objectDatabase?.Dispose();
 			_shaderDatabase?.Dispose();
 			_objectDecals.Clear();
+			_sectionFills.Clear();
 			base.Dispose(isDisposing);
 		}
 
@@ -601,6 +607,10 @@ namespace RhinoCyclesCore.Database
 		/// </summary>
 		private uint ClippingPlaneMaskFor(Guid objectId, Dictionary<Guid, ClippingPlaneObject> cache)
 		{
+			// The meshes of a clipping plane are section fills, already trimmed by the other planes.
+			// They lie exactly on their own plane, so nothing may clip them.
+			if (_clippingPlaneOrder.Contains(objectId)) return 0;
+
 			uint mask = 0;
 			int count = Math.Min(_clippingPlaneOrder.Count, 32);
 			for (int i = 0; i < count; i++)
@@ -1357,6 +1367,7 @@ namespace RhinoCyclesCore.Database
 			{
 				if (_renderEngine.ShouldBreak) return;
 				_objectDecals.TryRemove(d, out _);
+				_sectionFills.TryRemove(d, out _);
 				var cob = _objectDatabase.FindObjectRelation(d);
 				if (cob != null)
 				{
@@ -1384,6 +1395,8 @@ namespace RhinoCyclesCore.Database
 				var a = addedOrChanged[i];
 				cyclesDecalsPerInstance[i] = HandleMeshDecals(a.MeshId, a.Decals, a.Transform);
 			}
+
+			var clippingPlaneIds = ClippingPlaneIdsInDocument();
 
 			//foreach (var a in addedOrChanged)
 			Parallel.For(0, totalmeshes, i =>
@@ -1422,7 +1435,18 @@ namespace RhinoCyclesCore.Database
 					_objectDecals.TryRemove(a.InstanceId, out _);
 				}
 
-				HandleRenderMaterial(mat, matid, cyclesDecals, false);
+				var isSectionFill = clippingPlaneIds.Contains(a.RootId);
+				if (isSectionFill)
+				{
+					matid = SectionFillMaterialId(matid);
+					_sectionFills[a.InstanceId] = true;
+				}
+				else
+				{
+					_sectionFills.TryRemove(a.InstanceId, out _);
+				}
+
+				HandleRenderMaterial(mat, matid, cyclesDecals, false, sectionFill: isSectionFill);
 
 				//var cutout = _objectDatabase.MeshIsClippingObject(meshid);
 #pragma warning disable CS0618
@@ -1449,6 +1473,49 @@ namespace RhinoCyclesCore.Database
 
 				_objectDatabase.AddOrUpdateObject(ob);
 			});
+		}
+
+		/// <summary>
+		/// Ids of all clipping planes in the document. The ClippingPlanes collection can't be used
+		/// for this, because it is filled after the mesh instances have been handled.
+		/// </summary>
+		private HashSet<Guid> ClippingPlaneIdsInDocument()
+		{
+			var ids = new HashSet<Guid>();
+			var doc = RhinoDoc.FromRuntimeSerialNumber(_doc_serialnr);
+			if (doc == null) return ids;
+
+			var settings = new ObjectEnumeratorSettings
+			{
+				ObjectTypeFilter = ObjectType.ClipPlane,
+				HiddenObjects = true,
+				LockedObjects = true,
+				ReferenceObjects = true
+			};
+			foreach (var clippingPlane in doc.Objects.GetObjectList(settings))
+			{
+				ids.Add(clippingPlane.Id);
+			}
+			return ids;
+		}
+
+		/// <summary>
+		/// Section fills need a shader of their own, see CyclesShader.SectionFill.
+		/// </summary>
+		private static uint SectionFillMaterialId(uint matid) => RhinoMath.CRC32(matid, 0x46494c4c);
+
+		/// <summary>
+		/// Section fills use copies of the document materials, so RefreshMaterials doesn't reach them.
+		/// </summary>
+		private void RefreshSectionFillShaders()
+		{
+			foreach (var tup in _shaderDatabase.AllShaders)
+			{
+				if (tup.Item1 is CyclesShader shader && shader.SectionFill)
+				{
+					TriggerMaterialShaderChanged(shader, tup.Item2);
+				}
+			}
 		}
 
 		/// <summary>
@@ -1489,7 +1556,7 @@ namespace RhinoCyclesCore.Database
 		/// <param name="mat">RenderMaterial instance to handle</param>
 		/// <param name="decals">List of CyclesDecal that need to be integrated into the shader</param>
 		/// <param name="invisibleUnderside">True if geometry should be see-through from the backface. Used for the groundplane.</param>
-		private void HandleRenderMaterial(RenderMaterial mat, uint matId, List<CyclesDecal> decals, bool invisibleUnderside, bool shadowCatcher = false)
+		private void HandleRenderMaterial(RenderMaterial mat, uint matId, List<CyclesDecal> decals, bool invisibleUnderside, bool shadowCatcher = false, bool sectionFill = false)
 		{
 			if (_shaderDatabase.HasShader(matId))
 			{
@@ -1511,6 +1578,7 @@ namespace RhinoCyclesCore.Database
 			}
 			sh.InvisibleUnderside = invisibleUnderside;
 			sh.ShadowCatcher = shadowCatcher;
+			sh.SectionFill = sectionFill;
 			_shaderDatabase.AddShader(sh);
 		}
 
@@ -1537,6 +1605,8 @@ namespace RhinoCyclesCore.Database
 		{
 			// list of material hashes
 			var distinctMats = new List<uint>();
+			// shader hashes of section fills, with the material hash they were made from
+			var distinctFillMats = new Dictionary<uint, uint>();
 
 			RcCore.It.AddLogStringIfVerbose($"ApplyMaterialChanges: {mats.Count}");
 			_renderEngine.SetProgress(_renderEngine.RenderWindow, "Apply materials", -1.0f);
@@ -1570,6 +1640,12 @@ namespace RhinoCyclesCore.Database
 					HandleRenderMaterial(rm, decalMatId, decalInfo.Decals, false);
 					HandleMaterialChangeOnObject(decalMatId, obid, decalInfo.MeshId);
 				}
+				else if (_sectionFills.ContainsKey(obid))
+				{
+					var fillMatId = SectionFillMaterialId(mat.Id);
+					distinctFillMats[fillMatId] = mat.Id;
+					HandleMaterialChangeOnObject(fillMatId, obid, null);
+				}
 				else
 				{
 					// no mesh id here, but shouldn't be necessary either. Passing in null.
@@ -1580,15 +1656,16 @@ namespace RhinoCyclesCore.Database
 			totalmats = distinctMats.Count;
 			curmat = 0;
 			// list over material hashes, check if they exist. Create if new
-			foreach (var distinct in distinctMats)
+			foreach (var distinct in distinctMats.Concat(distinctFillMats.Keys))
 			{
+				var isSectionFill = distinctFillMats.TryGetValue(distinct, out var sourceMatId);
 				curmat++;
 				_renderEngine.SetProgress(_renderEngine.RenderWindow, $"Apply distinct material {curmat}/{totalmats}", -1.0f);
 				var existing = _shaderDatabase.GetShaderFromHash(distinct);
 				if (existing == null)
 				{
-					var rm = MaterialFromId(distinct);
-					HandleRenderMaterial(rm, distinct, null, false);
+					var rm = MaterialFromId(isSectionFill ? sourceMatId : distinct);
+					HandleRenderMaterial(rm, distinct, null, false, sectionFill: isSectionFill);
 				}
 				else
 				{
@@ -2269,6 +2346,7 @@ namespace RhinoCyclesCore.Database
 				{
 					RcCore.It.AddLogStringIfVerbose($"\tRenderPreset changed from {_oldRenderPreset.Value} to {renderPreset}, refreshing materials");
 					RefreshMaterials();
+					RefreshSectionFillShaders();
 				}
 				_oldRenderPreset = renderPreset;
 				if(eds.IntegratorHash!=_oldIntegratorHash)

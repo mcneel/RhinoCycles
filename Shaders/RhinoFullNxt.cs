@@ -635,8 +635,57 @@ namespace RhinoCyclesCore.Shaders
 			return finalMix;
 		}
 
+		/// <summary>
+		/// Set up the emission for a flat section fill. Connect the color to Color1 of the returned node.
+		/// </summary>
+		private MixNode FlatFillColor(EmissionNode emission)
+		{
+			// Cycles samples a surface as a light when its emission looks strong, which only adds noise here.
+			// Use a weak emission with a bright color instead. The linked factor stops Cycles from
+			// folding the two together.
+			const float scale = 100.0f;
+
+			var lightpath = new LightPathNode(m_shader, "light_path_for_flat_fill_color");
+			var scaled = new MixNode(m_shader, "flat_fill_scaled_color")
+			{
+				BlendType = MixNode.BlendTypes.Multiply,
+				UseClamp = false
+			};
+			scaled.ins.Color2.Value = new float4(scale, scale, scale, 1.0f);
+			lightpath.outs.IsCameraRay.Connect(scaled.ins.Fac);
+
+			emission.ins.Strength.Value = 1.0f / scale;
+			scaled.outs.Color.Connect(emission.ins.Color);
+
+			return scaled;
+		}
+
+		private ShaderNode EmptyBlendSlot(string name, bool flatFill)
+		{
+			var color = new float4(0.9, 0.9, 0.9, 1.0);
+			var diffuse = new DiffuseBsdfNode(m_shader, name + " diffuse bsdf");
+			diffuse.ins.Color.Value = color;
+			if (!flatFill)
+				return diffuse;
+
+			var lightpath = new LightPathNode(m_shader, name + " light path");
+			var emission = new EmissionNode(m_shader, name + " flat fill color");
+			var mixer = new MixClosureNode(m_shader, name + " flat fill mixer");
+
+			FlatFillColor(emission).ins.Color1.Value = color;
+			lightpath.outs.IsCameraRay.Connect(mixer.ins.Fac);
+			diffuse.outs.BSDF.Connect(mixer.ins.Closure1);
+			emission.outs.Emission.Connect(mixer.ins.Closure2);
+
+			return mixer;
+		}
+
 		private ShaderNode GetShaderPart(ShaderBody part, DecalProcessingInfo decalProcessingInfo = null)
 		{
+			// Without ClipAllRays the clipped-away part of an object still blocks the light,
+			// so its section fill would be black. Show the plain color instead.
+			var flatFill = m_original.SectionFill && !Utilities.GetEngineDocumentSettings(m_original.DocumentSerialNumber).IsProductPreset;
+
 			if (part.BlendMaterial)
 			{
 				ShaderNode materialOne = null;
@@ -653,9 +702,7 @@ namespace RhinoCyclesCore.Shaders
 				}
 				else
 				{
-					DiffuseBsdfNode diff = new DiffuseBsdfNode(m_shader, "materialOne diffuse bsdf");
-					diff.ins.Color.Value = new float4(0.9, 0.9, 0.9, 1.0);
-					materialOne = diff;
+					materialOne = EmptyBlendSlot("materialOne", flatFill);
 				}
 				if (decalProcessingInfo != null) decalProcessingInfo.AlphaOut = null;
 				if (part.MaterialTwo != null)
@@ -665,9 +712,7 @@ namespace RhinoCyclesCore.Shaders
 				}
 				else
 				{
-					DiffuseBsdfNode diff = new DiffuseBsdfNode(m_shader, "materialTwo diffuse bsdf");
-					diff.ins.Color.Value = new float4(0.9, 0.9, 0.9, 1.0);
-					materialTwo = diff;
+					materialTwo = EmptyBlendSlot("materialTwo", flatFill);
 				}
 				materialOne.GetClosureSocket().Connect(blender.ins.Closure1);
 				materialTwo.GetClosureSocket().Connect(blender.ins.Closure2);
@@ -759,7 +804,22 @@ namespace RhinoCyclesCore.Shaders
 						lightpath.outs.IsShadowRay.Connect(coloured_shadow_switch.ins.Value1);
 						coloured_shadow_switch.outs.Value.Connect(coloured_shadow_mix_custom.ins.Fac);
 						coloured_shadow.outs.BSDF.Connect(coloured_shadow_mix_custom.ins.Closure2);
-						principled.outs.BSDF.Connect(coloured_shadow_mix_custom.ins.Closure1);
+						if (flatFill)
+						{
+							var flat_lightpath = new LightPathNode(m_shader, "light_path_for_flat_fill");
+							var flat_color = new EmissionNode(m_shader, "flat_fill_color");
+							var flat_mixer = new MixClosureNode(m_shader, "flat_fill_mixer");
+
+							basewithao.outs.Color.Connect(FlatFillColor(flat_color).ins.Color1);
+							flat_lightpath.outs.IsCameraRay.Connect(flat_mixer.ins.Fac);
+							principled.outs.BSDF.Connect(flat_mixer.ins.Closure1);
+							flat_color.outs.Emission.Connect(flat_mixer.ins.Closure2);
+							flat_mixer.outs.Closure.Connect(coloured_shadow_mix_custom.ins.Closure1);
+						}
+						else
+						{
+							principled.outs.BSDF.Connect(coloured_shadow_mix_custom.ins.Closure1);
+						}
 					}
 
 					principled.Sss = PrincipledBsdfNode.ScatterMethod.RandomWalk; //SubsurfaceScatteringNode.SssEnumFromInt(RcCore.It.AllSettings.SssMethod);
@@ -1056,9 +1116,10 @@ namespace RhinoCyclesCore.Shaders
 
 					var shadeless_bsdf90 = new EmissionNode(m_shader, "shadeless_bsdf_");
 					shadeless_bsdf90.ins.Strength.Value = 1f;
+					var shadeless_color = flatFill ? FlatFillColor(shadeless_bsdf90).ins.Color1 : shadeless_bsdf90.ins.Color;
 
 					var shadeless_on_cameraray122 = new MathMultiply(m_shader, "shadeless_on_cameraray_");
-					shadeless_on_cameraray122.ins.Value2.Value = part.ShadelessAsFloat;
+					shadeless_on_cameraray122.ins.Value2.Value = flatFill ? 1.0f : part.ShadelessAsFloat;
 					shadeless_on_cameraray122.Operation = MathNode.Operations.Multiply;
 					shadeless_on_cameraray122.UseClamp = false;
 
@@ -1240,7 +1301,7 @@ namespace RhinoCyclesCore.Shaders
 					principledbsdf117.ins.Tangent.Value = new float4(0f, 0f, 0f, 1f);
 
 					var custom_environment_blend195 = new MixClosureNode(m_shader, "custom_environment_blend_principled_");
-					custom_environment_blend195.ins.Fac.Value = part.EnvironmentTexture.Amount;
+					custom_environment_blend195.ins.Fac.Value = flatFill ? 0.0f : part.EnvironmentTexture.Amount;
 
 					var coloured_shadow_trans_color_for_principled188 = new TransparentBsdfNode(m_shader, "coloured_shadow_trans_color_for_principled_");
 
@@ -1261,14 +1322,14 @@ namespace RhinoCyclesCore.Shaders
 					{
 						diffuse_base_color_through_alpha120.outs.Color.Connect(textureDecalMixin.ins.Color1);
 						textureDecalMixinOut.outs.Color.Connect(final_diffuse89.ins.Color);
-						textureDecalMixinOut.outs.Color.Connect(shadeless_bsdf90.ins.Color);
+						textureDecalMixinOut.outs.Color.Connect(shadeless_color);
 						textureDecalMixinOut.outs.Color.Connect(coloured_shadow_trans_color111.ins.Color);
 						textureDecalMixinOut.outs.Color.Connect(mix_diffuse_and_transparency_color187.ins.Color1);
 					}
 					else
 					{
 						diffuse_base_color_through_alpha120.outs.Color.Connect(final_diffuse89.ins.Color);
-						diffuse_base_color_through_alpha120.outs.Color.Connect(shadeless_bsdf90.ins.Color);
+						diffuse_base_color_through_alpha120.outs.Color.Connect(shadeless_color);
 						diffuse_base_color_through_alpha120.outs.Color.Connect(coloured_shadow_trans_color111.ins.Color);
 						diffuse_base_color_through_alpha120.outs.Color.Connect(mix_diffuse_and_transparency_color187.ins.Color1);
 					}
@@ -1324,7 +1385,7 @@ namespace RhinoCyclesCore.Shaders
 					add_diffuse_texture_alpha83.outs.Value.Connect(custom_alpha_cutter116.ins.Fac);
 					attennuated_refraction_color99.outs.Color.Connect(mix_diffuse_and_transparency_color187.ins.Color2);
 					mix_diffuse_and_transparency_color187.outs.Color.Connect(principledbsdf117.ins.BaseColor);
-					if (part.Shadeless)
+					if (part.Shadeless || flatFill)
 					{
 						shadeless96.outs.Closure.Connect(custom_environment_blend195.ins.Closure1);
 					}
