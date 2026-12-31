@@ -121,6 +121,10 @@ namespace RhinoCyclesCore
 
 		public bool InvisibleUnderside { get; set; } = false;
 		public bool ShadowCatcher { get; set; } = false;
+		/// <summary>
+		/// True if this shader is for the section fills of clipping planes.
+		/// </summary>
+		public bool SectionFill { get; set; } = false;
 
 		public bool RecordDataForBackShader(RenderMaterial rm, float gamma, bool nested = false)
 		{

@@ -324,9 +324,10 @@ Please click the link below for more information.", 69));
 
 				if (!Locked && Flush)
 				{
+					// Cleared first, so that changes arriving during the upload aren't missed.
+					Flush = false;
 					CheckFlushQueue();
 					Synchronize();
-					Flush = false;
 					Finished = false;
 
 				}
