@@ -282,6 +282,11 @@ namespace RhinoCyclesCore
 			return false;
 		}
 
+		/// <summary>
+		/// Tag the RDK change queue puts on display mode materials with a Luminosity setting.
+		/// </summary>
+		private const string LuminousTag = "rdk-display-luminosity";
+
 		private void RecordDataForCustomShaderPart(ShaderBody shb, RenderMaterial rm, float gamma)
 		{
 			var onMaterial = rm.ToMaterial(RenderTexture.TextureGeneration.Allow);
@@ -358,6 +363,7 @@ namespace RhinoCyclesCore
 			shb.RefractionRoughness = (float)onMaterial.RefractionGlossiness;
 			shb.TransparencyColor = transp;
 			shb.EmissionColor = emis;
+			shb.Luminous = rm.Tags?.Contains(LuminousTag) ?? false;
 
 			// In Rhino 7 plaster (through custom material) (also default material
 			// reflection roughness did nothing. Now it does. Set it to 1.0 always
@@ -859,6 +865,10 @@ namespace RhinoCyclesCore
 		public float4 EmissionColor { get; set; } = new float4();
 		public float4 EmissionColorGamma => EmissionColor ^ Gamma;
 		public bool HasEmission => !EmissionColor.IsZero(false);
+		/// <summary>
+		/// Set to true if the emission color should be visible without any light on the surface.
+		/// </summary>
+		public bool Luminous { get; set; }
 
 		public CyclesTextureImage DiffuseTexture { get; set; }
 		public bool HasDiffuseTexture => DiffuseTexture.HasProcedural;
