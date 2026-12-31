@@ -127,7 +127,7 @@ namespace RhinoCyclesCore
 					SkylightEnabled) ?
 					Color1AsFloat4: _tst
 				)
-			: RenderEngine.CreateFloat4(SkyColor) ^ Gamma;
+			: RenderEngine.CreateFloat4(SkyColor);
 
 		public float UseSkyColorAsFloat => (SkyColor.Equals(Color.Empty) || HasSkyEnvTexture) ? 0.0f : 1.0f;
 		public float SkyStrength => SkylightEnabled ? ( HasSkyEnvTexture ? SkyTexture.Strength : BgStrength) : 0.0f;
@@ -169,7 +169,7 @@ namespace RhinoCyclesCore
 		/// Reflection color, used if refl has no image
 		/// </summary>
 		public Color ReflectionColor { get; set; } = Color.Empty;
-		public ccl.float4 ReflectionColorAs4float => ReflectionColor.Equals(Color.Empty) ? _tst : RenderEngine.CreateFloat4(ReflectionColor) ^ Gamma;
+		public ccl.float4 ReflectionColorAs4float => ReflectionColor.Equals(Color.Empty) ? _tst : RenderEngine.CreateFloat4(ReflectionColor);
 
 		/// <summary>
 		/// True if custom reflection env is used
