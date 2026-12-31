@@ -1491,7 +1491,24 @@ namespace RhinoCyclesCore.Shaders
 					invert_alpha70.outs.Value.Connect(toggle_diffuse_texture_alpha_usage81.ins.Value1);
 					transparency_texture_amount80.outs.Value.Connect(toggle_transparency_texture82.ins.Value2);
 					coloured_shadow_mix_glass_principled118.outs.Closure.Connect(add_emission_to_final124.ins.Closure1);
-					diffuse_or_shadeless_emission126.outs.Closure.Connect(add_emission_to_final124.ins.Closure2);
+					if (part.Luminous)
+					{
+						// A quarter of the color at 4x strength, on camera rays only: Cycles estimates a linked
+						// strength as 1 and adds up both sides, so this stays below the limit where meshes get
+						// sampled as lights.
+						var luminous_on_cameraray = new MathMultiply(m_shader, "luminous_on_cameraray_");
+						luminous_on_cameraray.ins.Value2.Value = 4f;
+						light_path109.outs.IsCameraRay.Connect(luminous_on_cameraray.ins.Value1);
+
+						var luminous_emission = new EmissionNode(m_shader, "luminous_emission_");
+						luminous_emission.ins.Color.Value = part.EmissionColorGamma * (0.25f * (1f - part.Transparency));
+						luminous_on_cameraray.outs.Value.Connect(luminous_emission.ins.Strength);
+						luminous_emission.outs.Emission.Connect(add_emission_to_final124.ins.Closure2);
+					}
+					else
+					{
+						diffuse_or_shadeless_emission126.outs.Closure.Connect(add_emission_to_final124.ins.Closure2);
+					}
 					toggle_diffuse_texture_alpha_usage81.outs.Value.Connect(add_diffuse_texture_alpha83.ins.Value1);
 					toggle_transparency_texture82.outs.Value.Connect(add_diffuse_texture_alpha83.ins.Value2);
 					add_emission_to_final124.outs.Closure.Connect(custom_alpha_cutter116.ins.Closure1);
@@ -1597,7 +1614,8 @@ namespace RhinoCyclesCore.Shaders
 					// When useAlpha is set we need to ensure we actually pass on custom_alpha_cutter116, otherwise custom
 					// materials with alpha transparency of any sort will fail.
 					// See https://mcneel.myjetbrains.com/youtrack/issue/RH-84849
-					MixClosureNode outputNode = useAlpha > 0.0 ? custom_alpha_cutter116 : coloured_shadow_mix_glass_principled118;
+					// Luminous materials need it too, since that is where the emission gets added.
+					MixClosureNode outputNode = useAlpha > 0.0 || part.Luminous ? custom_alpha_cutter116 : coloured_shadow_mix_glass_principled118;
 
 					if (decalMaterials?.Count > 0)
 					{
