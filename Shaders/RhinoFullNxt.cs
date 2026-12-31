@@ -51,7 +51,19 @@ namespace RhinoCyclesCore.Shaders
 			if (m_original.DisplayMaterial)
 			{
 				var front = GetShaderPart(m_original.Front);
-				var back = GetShaderPart(m_original.Back);
+
+				// A Ground Plane with a hidden underside is see-through from below.
+				ClosureSocket backclosure;
+				if (m_original.InvisibleUnderside)
+				{
+					var transparent = new TransparentBsdfNode(m_shader, "transparent_gp");
+					transparent.ins.Color.Value = new float4(1.0, 1.0, 1.0, 1.0);
+					backclosure = transparent.outs.BSDF;
+				}
+				else
+				{
+					backclosure = GetShaderPart(m_original.Back).GetClosureSocket();
+				}
 
 				var backfacing=  new GeometryInfoNode(m_shader, "backfacepicker_");
 				var flipper = new MixClosureNode(m_shader, "front_or_back_");
@@ -59,7 +71,6 @@ namespace RhinoCyclesCore.Shaders
 				backfacing.outs.Backfacing.Connect(flipper.ins.Fac);
 
 				var frontclosure = front.GetClosureSocket();
-				var backclosure = back.GetClosureSocket();
 
 				frontclosure.Connect(flipper.ins.Closure1);
 				backclosure.Connect(flipper.ins.Closure2);
@@ -948,7 +959,24 @@ namespace RhinoCyclesCore.Shaders
 					transparency_texture_amount80.outs.Value.Connect(toggle_transparency_texture82.ins.Value2);
 					// either this or pbr into here, check which is better... coloured_shadow_mix_custom114.outs.Closure.Connect(add_emission_to_final124.ins.Closure1);
 					coloured_shadow_mix_glass_principled118.outs.Closure.Connect(add_emission_to_final124.ins.Closure1);
-					diffuse_or_shadeless_emission126.outs.Closure.Connect(add_emission_to_final124.ins.Closure2);
+					if (part.Luminous)
+					{
+						// A quarter of the color at 4x strength, on camera rays only: Cycles estimates a linked
+						// strength as 1 and adds up both sides, so this stays below the limit where meshes get
+						// sampled as lights.
+						var luminous_on_cameraray = new MathMultiply(m_shader, "luminous_on_cameraray_");
+						luminous_on_cameraray.ins.Value2.Value = 4f;
+						light_path109.outs.IsCameraRay.Connect(luminous_on_cameraray.ins.Value1);
+
+						var luminous_emission = new EmissionNode(m_shader, "luminous_emission_");
+						luminous_emission.ins.Color.Value = part.EmissionColorGamma * (0.25f * (1f - part.Transparency));
+						luminous_on_cameraray.outs.Value.Connect(luminous_emission.ins.Strength);
+						luminous_emission.outs.Emission.Connect(add_emission_to_final124.ins.Closure2);
+					}
+					else
+					{
+						diffuse_or_shadeless_emission126.outs.Closure.Connect(add_emission_to_final124.ins.Closure2);
+					}
 					toggle_diffuse_texture_alpha_usage81.outs.Value.Connect(add_diffuse_texture_alpha83.ins.Value1);
 					toggle_transparency_texture82.outs.Value.Connect(add_diffuse_texture_alpha83.ins.Value2);
 					add_emission_to_final124.outs.Closure.Connect(custom_alpha_cutter116.ins.Closure1);
@@ -1033,7 +1061,8 @@ namespace RhinoCyclesCore.Shaders
 					// When useAlpha is set we need to ensure we actually pass on custom_alpha_cutter116, otherwise custom
 					// materials with alpha transparency of any sort will fail.
 					// See https://mcneel.myjetbrains.com/youtrack/issue/RH-84849
-					return useAlpha > 0.0 ? custom_alpha_cutter116 : coloured_shadow_mix_glass_principled118;
+					// Luminous materials need it too, since that is where the emission gets added.
+					return useAlpha > 0.0 || part.Luminous ? custom_alpha_cutter116 : coloured_shadow_mix_glass_principled118;
 				}
 			}
 		}
